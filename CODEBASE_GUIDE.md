@@ -739,10 +739,12 @@ or configuration:
   2.25, SWarp, and solve-field path handling. The scripts stage work into `/tmp`
   and copy products back; any library path that passes such directories to
   external tools is affected.
-- The Astrometry.net wrapper has an in-place failure path that can remove the
-  input image when solve-field fails. `solve_astrometry_safe` in the photometry
-  script solves in a temp directory and `os.replace`s as protection; treat
-  in-place `Helper.run_astrometry` calls on irreplaceable files with caution.
+- The Astrometry.net wrapper had an in-place failure path that removed the
+  input image when solve-field failed (up to 0.13.x). From 0.14.0 an in-place
+  `Helper.run_astrometry` moves the input back from `<stem>_tmp.fits` unless
+  the solve succeeded and wrote its output; a killed process can still leave
+  the input under the `_tmp.fits` name. `solve_astrometry_safe` in the
+  photometry script solves in a temp directory and `os.replace`s as protection.
 
 ### Mutation and deletion hazards
 

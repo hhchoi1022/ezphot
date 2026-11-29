@@ -376,7 +376,7 @@ class ErrormapGenerator:
 
         import numpy as np
         # Calculate error map
-        bkg_rms_map = bkg.background_rms.astype(np.float32)
+        bkg_rms_map = self.backgroundgenerator._background_rms(bkg).astype(np.float32)   # = bkg.background_rms
         if target_ivpmask is not None:
             bkg_rms_map[target_ivpmask.data.astype(bool)] = np.nan
             

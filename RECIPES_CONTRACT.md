@@ -59,6 +59,12 @@ process_image(target_img, ra=None, dec=None, do_preprocess=False, do_platesolve=
   기본 100은 이전의 고정값과 같다.
 - 열: `path`(마지막으로 다룬 영상 = 이후 레시피가 읽는 영상), `raw_path`(입력), `telname`, `filter`, `obsdate`, `exptime`, `success`, `step`, `error`,
   `n_ref`(ZP 기준성 수), 헤더 값 `SEEING`, `ELLIP`, `SKYVAL`, `SKYSIG`, `ZP_APER_3`, `ZPERR_APER_3`, `UL5SKY_APER_3`, `K_COLOR_APER_3_g-r`.
+  0.14.0부터 헤더 값(`DATE-OBS`·`EXPTIME` 등)을 읽지 못하면 그 영상만 `step='load'`로 실패한다(전에는 배치 전체가 멈춤).
+- 0.14.0부터 photcal이 재시도(등급 상한 +0.5, CLASS_STAR 하한 −0.1, 5회) 뒤에도 기준성이 `photcal.min_number_of_sources`(기본 10)보다 적으면
+  그 영상은 `success=False`, `step='photometric_calibration'`(또는 `photometric_calibration_pass2`), `error='InsufficientReferenceStarsError: …'`다
+  (전에는 별 1–9개로 ZP를 쓰고 성공, 1개면 `ZPERR_APER_3` = 0). 실패한 photcal 자신은 헤더·FITS·`.cat`의 ZP 열·`.refcat`을 쓰지 않지만, 앞 단계 산출물은 남는다:
+  그 측광 패스가 쓴 `.cat`(ZP 열 없음)과 마스크·배경 파일, 2차 패스에서 실패했으면 1차 photcal이 쓴 영상 헤더의 ZP 키·`.refcat`·1차 그림,
+  그림을 켰으면 실패한 photcal의 별 선택 그림(`.refcat.png` 등). 실패 행이므로 이후 레시피는 이 영상을 쓰지 않는다. stack의 스택 영상 photcal도 같다.
 - 빈 입력: `NothingToDo("no images to process")`(1절).
 
 ### stack
@@ -102,6 +108,13 @@ dia_image(target_img, ra=None, dec=None, reference=None, config=None, clear=True
   `telname`·`filter`·`obsdate`·`exptime`은 science 영상 헤더 값이다(차영상 헤더의 `MJD-OBS`는 쓰지 않는다).
 - 차영상 forced는 forced_photometry의 `forced_image(<sub_ 영상>, ra, dec, 'header', {forced_photometry, forced_photometry_sub 섹션})`와 같다:
   카탈로그 `sub_<name>.fits.circ.cat`(4절), ZP는 차영상 헤더(science 영상 헤더에서 이어짐)의 `ZP_APER_k`, 국소 배경·오차는 forced_photometry의 차영상 규칙(3절).
+  0.14.0부터 convim `i`(`CONVOL00=IMAGE`: science를 reference PSF로 convolve, `sub_`는 science 플럭스 스케일 + reference PSF)이면 DIA가 `sub_`를 만든 직후
+  차영상 헤더 `ZP_APER_k`에 ΔZP_k = 2.5 log10(중앙값 F_conv,k / F_sci,k)를 더한다(`conv_`·`sci_`에서 같은 기준성(DIA 내부 재투영 science photcal의 별)의
+  구멍 k 플럭스, 국소 고리 배경 차감; 구멍 지름은 DIA 구멍 목록, seeing 배수는 science `SEEING`). 원래 값은 `ZPSCI_APER_k`, 보정량은 `DZPCONV_APER_k`,
+  별 수는 `ZPCONVN`, 상태는 `ZPCONV`(`APPLIED` 모두 보정 | `PARTIAL` 일부 | `SKIPPED` 없음, 빠진 구멍·이유는 주석)에 남는다. 구멍마다 별이 10개 미만이거나
+  중앙값 비가 [0.5, 1.05] 밖이면 그 구멍만 보정하지 않고(science ZP 유지, 그 구멍의 `ZPSCI_`/`DZPCONV_` 카드 없음) 경고 한 줄; 측정 중 오류도 `SKIPPED`로 남고 DIA는 계속한다.
+  그래서 IMAGE 차영상의 `sub_*.cat`·`.candidate`·forced `MAGSKY_APER_k`가 전보다 밝다(10″에서 보통 수–수십 mmag). convim `t`(TEMPLATE)는 그대로.
+  0.13.x 이하가 만든 `sub_`(헤더에 `ZPCONV` 없음)는 보정되지 않은 science ZP다.
   `ra`/`dec`를 주었는데 차영상 헤더에 유한한 `ZP_APER_3`가 없으면 그 행은 `success=False`, `step='apply_zp'`이고 값 열은 비어 있다(0.7.12까지는 성공에
   빈 값; `ra`/`dec` 없이 돌리면 ZP를 보지 않아 그대로 성공).
   forced의 다른 실패는 `step='forced_photometry'`(그 오류 문구 그대로). 차영상 전체 카탈로그의 `apply_zp`가 실패해도 `step='apply_zp'`다.
@@ -279,6 +292,9 @@ qa(summary, zperr_max=0.1, nref_min=10, seeing_max=5.0, depth_min=None, color_ma
 
 - 개구 목록은 `aperture_diameter_arcsec`(지름 ″, 기본 `[3, 5, 7, 10, 15]`) 순서대로, 그 뒤에 `aperture_diameter_seeing`(기본 `[2.5, 3.5]`) × seeing.
   기본값은 `defaults.PHOTOMETRY`(SExtractor `.cat`)와 `defaults.FORCED_PHOTOMETRY`(forced `.circ.cat`)에 있다.
+  DIA의 SExtractor 카탈로그(`sub_<name>.fits.cat`, `.candidate`, `.transient`)도 0.14.0부터 같은 기본 목록(`Subtract.find_transients`·`DIA` 기본값,
+  seeing 배수는 차영상 헤더 = science `SEEING`)이라 구멍 열이 `APER`…`APER_6` 7개이고 `APER_k`가 헤더 `ZP_APER_k`와 같은 구멍이다. 0.13.x 이하의 DIA 카탈로그는 `[5, 7, 10]″` + `[3.5, 4.5]` × seeing
+  (`APER` = 5″ … `APER_2` = 10″, `APER_3` = 3.5 × seeing, `APER_4` = 4.5 × seeing; SExtractor 마스크 param이 구멍 5개로 고정)이었고, 거기에 science 목록 같은 인덱스의 ZP가 붙어 있었다(예: 옛 `MAGSKY_APER_3`은 3.5 × seeing 구멍에 10″ ZP).
 - 열 접미사는 그 목록의 인덱스다. **인덱스 0은 접미사가 없고**(`MAG_APER`), k ≥ 1은 `_k`(`MAG_APER_1` …). 기본 목록에서
   `APER` = 3″, `APER_1` = 5″, `APER_2` = 7″, **`APER_3` = 10″**(`defaults.APER10_KEY`), `APER_4` = 15″, `APER_5` = 2.5 × seeing, `APER_6` = 3.5 × seeing.
 - seeing 배수 구멍은 영상마다 크기가 다르다. SExtractor `.cat`: process_images 2차 패스가 돌았으면 1차 패스 ZP 기준성의 seeing, 2차 패스가 없으면
@@ -365,8 +381,8 @@ qa(summary, zperr_max=0.1, nref_min=10, seeing_max=5.0, depth_min=None, color_ma
   등급 범위는 `defaults.MAG_RANGE`의 필터별 값(process_images의 `mag_faint_shift`는 없음).
 - 영역 컷은 하지 않는다(`ra_deg=dec_deg=None`, `inner_fraction=1.0`). refcat 별은 이미 process_images/stack의 영역 컷(그때의 타겟 중심 `radius_arcsec`,
   타겟이 없었으면 `inner_fraction`)을 거친 집합이고, 이렇게 해야 기준성이 넘긴 타겟의 위치·순서와 무관하다(고립 컷과 타겟 자기 포함은 예외).
-- 기준성이 `min_number_of_sources`보다 적어도 등급 범위를 넓혀 가며 진행한다. 0개면 그 영상은 `step='photometric_calibration'`으로 실패하고,
-  1개면 `ZPERR_APER_3`가 0이다. 요약 `n_ref`를 확인한다.
+- 기준성이 `min_number_of_sources`보다 적으면 등급 범위를 넓혀 가며 다시 고르고, 그래도 적으면 0.14.0부터 그 영상은 `step='photometric_calibration'`,
+  `error='InsufficientReferenceStarsError: …'`로 실패한다(전에는 1개 이상이면 그대로 진행해 1개면 `ZPERR_APER_3`가 0이었다). `--psf`의 `ZP_PSF` 기준성도 같은 규칙이다(그 PSF 단계에서 실패).
 - 영상 헤더와 FITS는 바꾸지 않는다(`update_header=False`, `save_image=False`). 같은 영상에 ZP가 둘(헤더 / forced 기준성)이 되므로 요약 `calibrate`로 구분한다.
 
 ## 6. 이 계약을 바꿀 때

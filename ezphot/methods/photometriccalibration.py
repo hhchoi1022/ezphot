@@ -15,6 +15,7 @@ import matplotlib.colors as mcolors
 
 
 from ezphot.helper import Helper
+from ezphot.error import InsufficientReferenceStarsError
 from ezphot.imageobjects import ScienceImage, ReferenceImage, CalibrationImage
 from ezphot.dataobjects import Catalog
 from ezphot.skycatalog import SkyCatalogUtility
@@ -269,7 +270,8 @@ class PhotometricCalibration:
 
                                 # 2-D ZP map (catalog columns only)
                                 zp_map: str = 'plane+r2+r4',
-                                zp_map_min_stars: int = 30):
+                                zp_map_min_stars: int = 30,
+                                strict: bool = True):
 
         """
         Perform photometric calibration of astronomical images.
@@ -343,7 +345,9 @@ class PhotometricCalibration:
             Whether to save the reference catalog.
         save_image : bool, optional
             Whether to write the target image (FITS and .info) to its savepath at the end, as before (default).
-            False leaves the files untouched; with update_header=True the header is then updated in memory only.
+            Photometric calibration changes only the header: a ScienceImage whose file is already at savepath
+            (unreplaced data) gets only its header written (ScienceImage.write_header); otherwise the whole image is
+            written. False leaves the files untouched; with update_header=True the header is then updated in memory only.
         zp_map : str or None, optional
             Position-dependent ZP per magnitude column, as extra catalog columns ('plane+r2+r4' default,
             'plane+r2', 'plane', 'quad'; None: off, no extra columns or header keys). Stars: select_stars with the
@@ -367,6 +371,11 @@ class PhotometricCalibration:
             mmag) in place of the Polynomial2D fit of the ZP stars drawn with zp_map=None.
         zp_map_min_stars : int, optional
             Minimum number of map stars (after clipping) for a zp_map fit; fewer -> ZPPOS_<k> = 0.
+        strict : bool, optional
+            True (default): fewer than min_number_of_sources reference stars after the 5 selection rounds (each
+            failing round raises mag_upper by 0.5 and lowers classstar_lower by 0.1) raise
+            ezphot.error.InsufficientReferenceStarsError (a ValueError) before the header, figures or files are
+            touched. False: go on with the stars found, as earlier versions did (a ZP from very few stars, ZPERR 0 for one).
 
         Returns
         -------
@@ -543,6 +552,11 @@ class PhotometricCalibration:
                 self.helper.print(f"[WARN] No enough sources found. Increasing mag_max to {mag_max}, classstar_lower to {classstar_lower}", verbose)
             else:
                 break
+        # Still too few after the retries: no ZP (before any header update or figure)
+        if strict and len(matched_obj) < min_number_of_sources:
+            raise InsufficientReferenceStarsError(
+                f"{len(matched_obj)} reference stars < min_number_of_sources {min_number_of_sources} after the selection "
+                f"retries (last: mag {mag_min} to {selection_mag_max}, classstar_lower {selection_classstar_lower:.1f}); no ZP")
 
         # 2-D ZP map stars: the cuts of the last ZP-star selection above, but over the whole image (no region cut)
         if zp_map is not None and not {'X_IMAGE', 'Y_IMAGE'} <= set(target_catalog.data.colnames):
@@ -1165,9 +1179,10 @@ class PhotometricCalibration:
             target_catalog.info.update(key, value)
             filtered_catalog.info.update(key, value)
 
-        # Update the target image
+        # Update the target image: only the header changed here (write_header writes the whole image when the file at
+        # savepath is not already this image's data; classes without write_header write the whole image)
         if save_image:
-            target_img.write(verbose = verbose)
+            getattr(target_img, 'write_header', target_img.write)(verbose = verbose)
 
         if save:
             target_catalog.write(verbose = verbose)

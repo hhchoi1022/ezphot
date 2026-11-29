@@ -1913,50 +1913,56 @@ class PhotometryHelper(Configuration):
             # Rename target_path if target_outpath and target_path are the same
             remove_tmpfile = False
             tmp_target_path = target_path
+            solved = False
             if target_outpath.resolve() == target_path.resolve():
                 tmp_target_path = target_path.with_name(target_path.stem + '_tmp.fits')
                 target_path.rename(tmp_target_path)  # Rename the actual file
                 remove_tmpfile = True
+            try:   # from here on: the finally below puts a renamed input back
+                # Build the command
+                command = [
+                    'solve-field', str(tmp_target_path),
+                    '--dir', str(tmpdir),
+                    '--cpulimit', '300',
+                    '--use-source-extractor',
+                    '--source-extractor-config', str(sexconfig_path),
+                    '--x-column', 'X_IMAGE',
+                    '--y-column', 'Y_IMAGE',
+                    '--sort-column', 'MAG_AUTO',
+                    '--sort-ascending',
+                    '--no-remove-lines',
+                    '--uniformize', '0',
+                    '--no-plots',
+                    '--new-fits', str(target_outpath),
+                    '--overwrite'
+                ]
 
-            # Build the command
-            command = [
-                'solve-field', str(tmp_target_path),
-                '--dir', str(tmpdir),
-                '--cpulimit', '300',
-                '--use-source-extractor',
-                '--source-extractor-config', str(sexconfig_path),
-                '--x-column', 'X_IMAGE',
-                '--y-column', 'Y_IMAGE',
-                '--sort-column', 'MAG_AUTO',
-                '--sort-ascending',
-                '--no-remove-lines',
-                '--uniformize', '0',
-                '--no-plots',
-                '--new-fits', str(target_outpath),
-                '--overwrite'
-            ]
-
-            if ra is not None and dec is not None:
-                command.extend(['--ra', str(ra), '--dec', str(dec), '--radius', str(radius)])
-            if pixelscale:
-                command.extend(['--scale-unit', 'arcsecperpix','--scale-low', str(pixelscale - 0.1), '--scale-high', str(pixelscale + 0.1)])
+                if ra is not None and dec is not None:
+                    command.extend(['--ra', str(ra), '--dec', str(dec), '--radius', str(radius)])
+                if pixelscale:
+                    command.extend(['--scale-unit', 'arcsecperpix','--scale-low', str(pixelscale - 0.1), '--scale-high', str(pixelscale + 0.1)])
             
-            # Run astrometry with timeout
-            command_str = ' '.join(command)
-            self.print(f'RUN COMMAND: {command_str}', verbose)
-            try:
+                # Run astrometry with timeout
+                command_str = ' '.join(command)
+                self.print(f'RUN COMMAND: {command_str}', verbose)
                 result = self.run_command(command, cwd = tmpdir, timeout = 900)
                     
                 # Check if the output file was created
                 solved_file = Path(tmpdir) / Path(tmp_target_path).with_suffix('.solved').name              
-                if solved_file.is_file():
+                if solved_file.is_file() and target_outpath.is_file():
+                    solved = True
                     self.print('Astrometry process finished=====================', verbose)
                     return True, str(target_outpath)
                 else:        
                     raise ExternalToolError(f"Astrometry process failed: {result.stderr}")
             finally:
+                # In-place run: the input was moved to *_tmp.fits. Delete it only after a
+                # successful solve wrote target_outpath; otherwise move it back to its original name.
                 if remove_tmpfile and tmp_target_path.exists():
-                    tmp_target_path.unlink()
+                    if solved:
+                        tmp_target_path.unlink()
+                    else:
+                        os.replace(tmp_target_path, target_path)
                     
     def run_sextractor(self, 
                        target_path: Union[str, Path], 
@@ -2039,7 +2045,8 @@ class PhotometryHelper(Configuration):
             
         if target_mask is not None:
             sex_params['FLAG_IMAGE'] = str(target_mask)
-            sex_params['PARAMETERS_NAME'] = 'sexflag.param'
+        # A FLAG_IMAGE needs the IMAFLAGS_ISO columns of sexflag.param; a PARAMETERS_NAME given by the caller is kept
+        base_param_name = 'sexflag.param' if target_mask is not None else 'sex.param'
             
         if target_weight is not None:
             sex_params['WEIGHT_GAIN'] = 'N'
@@ -2056,7 +2063,7 @@ class PhotometryHelper(Configuration):
                     
             # write the modified parameter file in this run's tmpdir (multiprocess safe; the base file is only read)
             if not 'PARAMETERS_NAME' in sex_params.keys():
-                tmp_param_file = tmpdir / 'sex.param'
+                tmp_param_file = tmpdir / base_param_name
                 if 'PHOT_APERTURES' in sex_params.keys():
                     len_apertures = len(sex_params['PHOT_APERTURES'].split(','))
                 else:
@@ -2064,11 +2071,13 @@ class PhotometryHelper(Configuration):
                     
                 if len_apertures > 1:
                     tmp_param = prepare_param_file_with_apertures(
-                        self.sexpath / 'sex.param',
+                        self.sexpath / base_param_name,
                         len_apertures,
                         tmp_param_file
                     )
                     sex_params['PARAMETERS_NAME'] = str(tmp_param)
+                elif target_mask is not None:
+                    sex_params['PARAMETERS_NAME'] = 'sexflag.param'   # its copy in tmpdir (the cwd), as before
                     
             # SExtractor keeps file names in 256-byte buffers and aborts (SIGABRT, "buffer overflow detected") on longer ones.
             # A file path longer than 200 bytes is passed as a short name in tmpdir (the cwd): an input as a symlink with its

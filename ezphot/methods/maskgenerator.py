@@ -11,7 +11,8 @@ from astropy.stats import SigmaClip
 from skimage.draw import disk
 import astroscrappy as cr
 from photutils.aperture import CircularAperture
-from photutils.segmentation import detect_threshold, detect_sources, SourceCatalog
+from photutils.segmentation import SegmentationImage, SourceCatalog
+from scipy import ndimage as ndi
 
 from ezphot.imageobjects import Mask, ScienceImage, ReferenceImage, CalibrationImage
 from ezphot.helper import Helper
@@ -199,13 +200,39 @@ class MaskGenerator():
         self.helper.print(f"Masking source... [sigma = {sigma}, mask_radius_factor = {mask_radius_factor}]", verbose)
         npixels = self.helper.load_config(target_img.config['SEX_CONFIG'])['DETECT_MINAREA']
         image_data, image_header = target_img.data, target_img.header
-        sigma_clip = SigmaClip(sigma=sigma)
-        threshold = detect_threshold(data = image_data, nsigma=sigma/np.sqrt(npixels), mask = target_mask.data, sigma_clip=sigma_clip)
-        segment_img = detect_sources(image_data, threshold, npixels=npixels, mask = target_mask.data) 
+        # Threshold as photutils detect_threshold (background + nsigma * error from the sigma-clipped mean and std of
+        # the unmasked pixels), with the clip on a float64 1-D copy of the finite unmasked pixels through astropy's C
+        # path (axis given): ~2x faster than the float32 path; the threshold moves by ~1e-6 relative.
+        mask = target_mask.data
+        mask = None if mask is None else np.asarray(mask).astype(bool)   # nonzero = masked
+        if mask is not None and mask.all():
+            raise ValueError('mask must not be True for every pixel. There are no unmasked pixels in the image to detect sources.')
+        valid = np.isfinite(image_data) if mask is None else (np.isfinite(image_data) & ~mask)
+        clipped = SigmaClip(sigma=sigma)(np.asarray(image_data[valid], dtype=np.float64)[None, :], axis=1, masked=False)
+        threshold = np.float64(np.nanmean(clipped) + np.nanstd(clipped) * (sigma / np.sqrt(npixels)))
+        del valid, clipped
+        # Sources as photutils detect_sources (8-connected unmasked pixels > threshold, at least npixels of them,
+        # labels renumbered 1..n in order), vectorised: one label pass and pixel counts instead of a loop per component.
+        segment_img = None
+        above = image_data > threshold
+        if mask is not None:
+            above &= ~mask
+        labels, n_raw = ndi.label(above, structure=np.ones((3, 3), dtype=bool))
+        del above
+        if n_raw > 0:
+            keep = np.bincount(labels.ravel(), minlength=n_raw + 1) >= npixels
+            keep[0] = False
+            if keep.any():
+                lut = np.zeros(n_raw + 1, dtype=labels.dtype)
+                lut[keep] = np.arange(1, np.count_nonzero(keep) + 1, dtype=labels.dtype)
+                segment_img = SegmentationImage(lut[labels])
+        del labels
         
         if segment_img:
             S = SourceCatalog(image_data, segment_img)
-            props = S.to_table()
+            # Only the columns used below (the default table also computes kron/moment columns: seconds per image)
+            centroid_columns = ['x_centroid', 'y_centroid'] if hasattr(type(S), 'x_centroid') else ['xcentroid', 'ycentroid'] # DEPENDING ON THE VERSION OF PHOTUTILS
+            props = S.to_table(columns = ['area', 'max_value'] + centroid_columns)
             new_mask = np.zeros(image_data.shape, dtype=bool)
             
             # Split props into saturated and non-saturated sources

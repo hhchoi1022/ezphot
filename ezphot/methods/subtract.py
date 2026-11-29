@@ -3,6 +3,7 @@
 import inspect
 import json
 import re
+import warnings
 from typing import Union, List
 from pathlib import Path
 from astropy.table import Table
@@ -13,6 +14,8 @@ import numpy as np
 from shapely.geometry import Polygon
 from astropy.nddata import Cutout2D
 from astropy.coordinates import SkyCoord
+from astropy.stats import sigma_clipped_stats
+from photutils.aperture import CircularAperture, aperture_photometry
 from matplotlib.gridspec import GridSpec
 from sklearn.preprocessing import MinMaxScaler
 import matplotlib.pyplot as plt
@@ -326,8 +329,8 @@ class Subtract:
                         
                         # Photometry configuration
                         detection_sigma: float = 1.5,
-                        aperture_diameter_arcsec: List[float] = [5, 7, 10],
-                        aperture_diameter_seeing: List[float] = [3.5, 4.5],
+                        aperture_diameter_arcsec: List[float] = [3, 5, 7, 10, 15],
+                        aperture_diameter_seeing: List[float] = [2.5, 3.5],
                         kron_factor: float = 1.5,
                         catalog_type: str = 'GAIAXP',
                         
@@ -375,9 +378,11 @@ class Subtract:
         detection_sigma : float, optional
             The detection sigma for the target image.
         aperture_diameter_arcsec : List[float], optional
-            The aperture diameter in arcseconds for the target image.
+            The aperture diameter in arcseconds for the target image. Default [3, 5, 7, 10, 15], the science
+            apertures (AperturePhotometry.sex_photometry): the difference image carries the science header
+            ZP_APER_k, which apply_zp puts on MAG_APER_k of the same index k.
         aperture_diameter_seeing : List[float], optional
-            The aperture diameter in seeing for the target image.
+            The aperture diameter in seeing for the target image. Default [2.5, 3.5], as for the science image.
         kron_factor : float, optional
             The Kron factor for the target image.
         target_transient_number : int, optional
@@ -529,10 +534,12 @@ class Subtract:
                 visualize = visualize,
                 save_fig = False,
                 save_refcat = False,
-                zp_map = None   # regridded image: no 2-D ZP map
+                zp_map = None,   # regridded image: no 2-D ZP map
+                strict = False   # rough values for the transient criteria: go on with few reference stars
                 )
         except:
             update_kwargs = dict(SEEING = (np.median(reprojected_target_catalog.data['FWHM_IMAGE']) * np.mean(reprojected_target_img.pixelscale),''))
+            reprojected_target_ref_catalog = None   # no reference stars: default CLASS_STAR / ELONGATION criteria below
         
         reprojected_target_img.remove(remove_main = False, remove_connected_files = True, skip_patterns = ['*.refcat', '*.invalidmask'], verbose = verbose)
         
@@ -562,9 +569,13 @@ class Subtract:
                 skysig_target = 50
 
                 
-        reprojected_target_ref_catalog_data = reprojected_target_ref_catalog.data
-        transient_criteria['classstar_lower'] = min(0.0, 0.9 * np.median(reprojected_target_ref_catalog_data['CLASS_STAR']))
-        transient_criteria['elongation_upper'] = max(2.0, 1.5 * np.median(reprojected_target_ref_catalog_data['ELONGATION']))
+        if reprojected_target_ref_catalog is not None:
+            reprojected_target_ref_catalog_data = reprojected_target_ref_catalog.data
+            transient_criteria['classstar_lower'] = min(0.0, 0.9 * np.median(reprojected_target_ref_catalog_data['CLASS_STAR']))
+            transient_criteria['elongation_upper'] = max(2.0, 1.5 * np.median(reprojected_target_ref_catalog_data['ELONGATION']))
+        else:   # the bounds the two lines above never go past
+            transient_criteria['classstar_lower'] = 0.0
+            transient_criteria['elongation_upper'] = 2.0
         if iu is None:
             transient_criteria['flux_upper_target'] = saturation_level_target
         else:
@@ -590,6 +601,9 @@ class Subtract:
             # Temporary copy in the target's product directory (as in _reproject_to_target), not the reference's
             reference_img_temp.savedir = reprojected_target_img.savepath.savedir
             reference_img_temp.path = reference_img_temp.savedir / (uuid.uuid4().hex + '.fits')
+            # ScienceImage.savepath uses .filename (fixed at init): point it at the temporary name too, or write()
+            # and remove() below would act on the reference's own file name in this directory
+            reference_img_temp.filename = reference_img_temp.path.name
             reference_img_temp.write(verbose = False)
             
             # Step 2: Reproject reference images to reprojected_target_img
@@ -650,7 +664,8 @@ class Subtract:
                     visualize = visualize,
                     save_fig = False,
                     save_refcat = False,
-                    zp_map = None   # regridded image: no 2-D ZP map
+                    zp_map = None,   # regridded image: no 2-D ZP map
+                    strict = False   # rough values (seeing, sky, saturation) for hotpants: go on with few reference stars
                     )         
             except:
                 update_kwargs = dict(SEEING = (np.median(reference_catalog.data['FWHM_IMAGE']) * np.mean(reprojected_reference_img.pixelscale),''))
@@ -838,6 +853,23 @@ class Subtract:
             subframe_target_img.rename(new_name = 'sci_' + output_name, verbose = False)
             subframe_reference_img.rename(new_name = 'ref_'+ output_name, verbose = False)
 
+            # convim 'i': sub_ has the reference PSF in the science flux scale -> aperture ZPs from conv_/sci_ fluxes
+            if convim == 'i':
+                if reprojected_target_ref_catalog is not None:
+                    zp_stars = reprojected_target_ref_catalog.data
+                    star_ra, star_dec = zp_stars['X_WORLD'], zp_stars['Y_WORLD']
+                else:
+                    star_ra = star_dec = None
+                self._convolved_science_zp(
+                    subtract_img = subframe_subtract_img,
+                    star_ra = star_ra,
+                    star_dec = star_dec,
+                    aperture_diameter_arcsec = aperture_diameter_arcsec,
+                    aperture_diameter_seeing = aperture_diameter_seeing,
+                    verbose = verbose)
+                if save:
+                    subframe_subtract_img.write(verbose = False)
+
             # Step 5: Extract sources
             tbl_first = subframe_subtract_img.photometry_sex(
                 target_bkg = None,  # No background for subtraction
@@ -894,7 +926,12 @@ class Subtract:
                 step_number += 1
                 negative_subframe_subtract_img = subframe_subtract_img.copy()
                 negative_subframe_subtract_img.path = subframe_subtract_img.savepath.savedir / ('inv_' + subframe_subtract_img.savepath.savepath.name)
+                # ScienceImage.savepath uses .filename: without this the inverted image is never written and
+                # SExtractor runs on the positive sub_ image (and save=False deletes its sub_*.cat)
+                negative_subframe_subtract_img.filename = negative_subframe_subtract_img.path.name
                 negative_subframe_subtract_img.data = -subframe_subtract_img.data        
+                # Written here, always: photometry_sex would take an inv_ file left by an interrupted run as it is
+                negative_subframe_subtract_img.write(verbose = False)
 
                 tbl_second = negative_subframe_subtract_img.photometry_sex(
                     target_bkg = None,  # No background for subtraction
@@ -1048,6 +1085,8 @@ class Subtract:
                             target_img = subframe_subtract_img,
                             save = True,
                             verbose = verbose)
+                if save and len(transient_catalog.data) == 0:
+                    transient_catalog.write(verbose = verbose)   # none left: replace an earlier .transient
                         
                 if save_transient_figure:
                     all_transients = transient_catalog.data[:show_transient_numbers]
@@ -1080,6 +1119,9 @@ class Subtract:
                         save = True,
                         verbose = verbose
                     )   
+                elif save:
+                    # none left after the negative/reverse passes: replace the unfiltered .candidate written by select_transients
+                    candidate_catalog.write(verbose = verbose)
                 if save_candidate_figure:
                     all_candidates = candidate_catalog.data[:show_candidate_numbers]
                     ra = all_candidates['X_WORLD']
@@ -1112,6 +1154,9 @@ class Subtract:
                         save = True,
                         verbose = verbose
                     )   
+                elif save:
+                    # none left after the negative/reverse passes: replace the unfiltered .candidate written by select_transients
+                    candidate_catalog.write(verbose = verbose)
                 if save_candidate_figure:
                     all_candidates = candidate_catalog.data[:show_candidate_numbers]
                     ra = all_candidates['X_WORLD']
@@ -1148,6 +1193,135 @@ class Subtract:
             subframe_reference_imglist.append(subframe_reference_img)
             subframe_subtract_imglist.append(subframe_subtract_img)     
         return subtracted_catalogs, candidate_catalogs, transient_catalogs, subframe_target_imglist, subframe_reference_imglist, subframe_subtract_imglist
+
+    def _convolved_science_zp(self,
+                              subtract_img: ScienceImage,
+                              star_ra,
+                              star_dec,
+                              aperture_diameter_arcsec,
+                              aperture_diameter_seeing,
+                              min_stars: int = 10,
+                              verbose: bool = True) -> dict:
+        """
+        Aperture ZPs of a difference image made with convim 'i' (hotpants -c i: science convolved to the reference
+        PSF). With -n i (normim, default) hotpants keeps sub_ in the flux scale of the science, but its sources have
+        the reference PSF, so the science header ZP_APER_k it carries (aperture losses of the science PSF) make
+        aperture magnitudes on sub_ too faint. Per aperture k with a ZP_APER_k in the header of subtract_img:
+        dZP_k = 2.5 log10(median over stars of F_conv,k / F_sci,k), F = aperture sum minus the 3-sigma-clipped mean of
+        an annulus (radii max(15", r_max + 5") to that + 10"), on conv_<name> (hotpants -oci output: the convolved
+        science, science flux scale) and sci_<name> (the science subframe) next to sub_<name>, same pixel grid as
+        subtract_img (its data in memory).
+        Apertures: aperture_diameter_arcsec, then aperture_diameter_seeing x the header SEEING (science seeing), in
+        the order of the catalog columns MAG_APER, MAG_APER_1, ... (index k = position in that list, as for
+        AperturePhotometry.sex_photometry). Stars: star_ra / star_dec (deg) whose box lies inside the images with
+        finite pixels and no hotpants fill (0 < |value| < 1e-20, e.g. above iu/tu in sub_); per aperture the stars
+        with a positive science flux there.
+        Per aperture with at least min_stars stars and a median ratio in [0.5, 1.05] (a convolution with a unit-sum
+        kernel can only lower the light inside an aperture), in the header of subtract_img (in memory):
+        ZP_APER_k += dZP_k, HIERARCH ZPSCI_APER_k = the science value, HIERARCH DZPCONV_APER_k = dZP_k. The other
+        apertures keep the science ZP_APER_k and get no ZPSCI/DZPCONV card. ZPCONV = 'APPLIED' (all corrected),
+        'PARTIAL' (some; the others named in its comment and a printed warning) or 'SKIPPED' (none, or no conv_/sci_
+        file, no ZP_APER_k, no stars, or an error while measuring: reason in its comment, printed warning);
+        ZPCONVN = number of stars measured. Reads sci_/conv_ (memory maps), writes no file; does not raise.
+
+        Returns
+        -------
+        dict
+            status ('APPLIED', 'PARTIAL' or 'SKIPPED'), reason, n_stars, dzp ({ZP key: dZP_k} of the corrected).
+        """
+        header = subtract_img.header
+        sub = Path(subtract_img.path)
+        name = sub.name[len('sub_'):] if sub.name.startswith('sub_') else sub.name
+        sci, conv = sub.with_name('sci_' + name), sub.with_name('conv_' + name)
+        diameters = [float(d) for d in np.atleast_1d(aperture_diameter_arcsec)]
+        seeing = subtract_img.seeing
+        if aperture_diameter_seeing is not None and seeing is not None:
+            diameters += [seeing * float(k) for k in np.atleast_1d(aperture_diameter_seeing)]
+        apertures = {('ZP_APER' if k == 0 else f'ZP_APER_{k}'): d for k, d in enumerate(diameters)}
+        apertures = {key: d for key, d in apertures.items() if key in header}
+        result = dict(status = 'SKIPPED', reason = None, n_stars = 0, dzp = dict())
+
+        def _skip(reason):
+            result['reason'] = reason
+            header['ZPCONV'] = ('SKIPPED', reason[:46].encode('ascii', 'replace').decode())   # FITS cards are ASCII
+            header['ZPCONVN'] = (result['n_stars'], 'stars of the convim i ZP correction')
+            print(f"[Subtract] Warning: {sub.name}: convim i ZP correction skipped ({reason}); ZP_APER_k = science values", flush = True)
+            return result
+
+        if len(apertures) == 0:
+            return _skip('no ZP_APER_k in the header')
+        if not (sci.exists() and conv.exists()):
+            return _skip(f'no {sci.name if not sci.exists() else conv.name}')
+        if star_ra is None or len(star_ra) == 0:
+            return _skip('no reference stars')
+
+        try:   # a measurement error (file, WCS, photometry) skips the correction instead of failing the DIA
+            scale = float(np.mean(subtract_img.pixelscale))   # arcsec / px
+            radii = np.array(list(apertures.values())) / 2 / scale
+            r_in = max(15.0 / scale, radii.max() + 5.0 / scale)
+            r_out = r_in + 10.0 / scale
+            b = int(np.ceil(r_out)) + 2
+            yy, xx = np.mgrid[-b:b + 1, -b:b + 1]
+            x, y = subtract_img.wcs.all_world2pix(np.asarray(star_ra, float), np.asarray(star_dec, float), 0)
+            ratios = []   # per star: F_conv,k / F_sci,k, NaN where F_sci,k <= 0
+            sub_data = subtract_img.data   # in memory (with save=False its file is already gone)
+            with fits.open(sci, memmap = True) as hdul_sci, fits.open(conv, memmap = True) as hdul_conv:
+                ny, nx = hdul_sci[0].shape
+                for xi, yi in zip(x, y):
+                    if not (np.isfinite(xi) and np.isfinite(yi)):
+                        continue
+                    xa, ya = int(round(xi)), int(round(yi))
+                    if not (b <= xa < nx - b and b <= ya < ny - b):
+                        continue
+                    box = (slice(ya - b, ya + b + 1), slice(xa - b, xa + b + 1))
+                    cuts = [np.array(d[box], dtype = float) for d in (hdul_sci[0].data, hdul_conv[0].data, sub_data)]
+                    if not all(np.all(np.isfinite(c) & ~((np.abs(c) > 0) & (np.abs(c) < 1e-20))) for c in cuts):
+                        continue
+                    rr = np.hypot(xx - (xi - xa), yy - (yi - ya))
+                    annulus = (rr >= r_in) & (rr < r_out)
+                    aper = [CircularAperture((xi - xa + b, yi - ya + b), r = r) for r in radii]
+                    f_sci, f_conv = (np.array([float(t[f'aperture_sum_{i}'][0]) for i in range(len(aper))])
+                                     for t in (aperture_photometry(c - sigma_clipped_stats(c[annulus], sigma = 3.0)[0], aper)
+                                               for c in cuts[:2]))
+                    if np.any(f_sci > 0):
+                        with np.errstate(divide = 'ignore', invalid = 'ignore'):
+                            ratios.append(np.where(f_sci > 0, f_conv / f_sci, np.nan))
+            ratios = np.array(ratios).reshape(-1, len(apertures))
+            n_k = np.isfinite(ratios).sum(axis = 0)
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore', RuntimeWarning)   # an aperture without any star: NaN
+                median_ratio = np.nanmedian(ratios, axis = 0) if len(ratios) else np.full(len(apertures), np.nan)
+        except Exception as e:
+            return _skip(f'{type(e).__name__}: {e}')
+        result['n_stars'] = len(ratios)
+
+        # Per aperture: corrected only with >= min_stars stars and a median ratio in [0.5, 1.05]
+        skipped = []
+        for (key, _), ratio, n in zip(apertures.items(), median_ratio, n_k):
+            if n < min_stars or not (0.5 <= ratio <= 1.05):
+                skipped.append(f"{key[len('ZP_'):]} ({n} stars, ratio {ratio:.3f})")
+                continue
+            dzp = float(2.5 * np.log10(ratio))
+            zp_science = float(header[key])
+            suffix = key[len('ZP_'):]
+            header[f'ZPSCI_{suffix}'] = (zp_science, 'science ZP, uncorrected')
+            header[f'DZPCONV_{suffix}'] = (dzp, 'convim i ZP correction')
+            header[key] = (zp_science + dzp, f'Zeropoint for MAG_{suffix}, convim i')
+            result['dzp'][key] = dzp
+        if len(result['dzp']) == 0:
+            return _skip('no aperture passed: ' + '; '.join(skipped))
+        if skipped:
+            result['status'] = 'PARTIAL'
+            result['reason'] = 'not corrected: ' + '; '.join(skipped)
+            header['ZPCONV'] = ('PARTIAL', ('not corrected: ' + ' '.join(k.split(' ')[0] for k in skipped))[:46])
+            print(f"[Subtract] Warning: {sub.name}: convim i ZP correction {result['reason']}; those ZP_APER_k = science values", flush = True)
+        else:
+            result['status'] = 'APPLIED'
+            header['ZPCONV'] = ('APPLIED', 'ZP_APER_k += DZPCONV_APER_k (convim i)')
+        header['ZPCONVN'] = (len(ratios), 'stars of the convim i ZP correction')
+        self.helper.print(f"convim i ZP correction from {len(ratios)} stars: "
+                          + ', '.join(f'{k} {v:+.4f}' for k, v in result['dzp'].items()), verbose)
+        return result
 
     def select_transients(self,
                             target_catalog: Catalog,
@@ -2186,8 +2360,8 @@ if __name__ == '__main__':
     
     # Photometry configuration
     detection_sigma: float = 1.5
-    aperture_diameter_arcsec = [5, 7, 10]
-    aperture_diameter_seeing = [3.5, 4.5]
+    aperture_diameter_arcsec = [3, 5, 7, 10, 15]
+    aperture_diameter_seeing = [2.5, 3.5]
     kron_factor = 1.5
     catalog_type = 'GAIAXP'
     
@@ -2225,8 +2399,8 @@ if __name__ == '__main__':
         
         # Photometry configuration
         detection_sigma = 1.5,
-        aperture_diameter_arcsec = [5, 7, 10],
-        aperture_diameter_seeing = [3.5, 4.5],
+        aperture_diameter_arcsec = [3, 5, 7, 10, 15],
+        aperture_diameter_seeing = [2.5, 3.5],
         kron_factor = 1.5,
         catalog_type = 'GAIAXP',
         

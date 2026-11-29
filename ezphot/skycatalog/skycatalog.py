@@ -11,6 +11,23 @@ from astropy.table import Table, vstack
 from astroquery.vizier import Vizier
 from pathlib import Path
 from ezphot.helper import Helper
+
+# Parsed catalog summary tables: {path: ((inode, size, mtime_ns), Table)}
+_SUMMARY_CACHE = {}
+
+def _read_summary(path):
+    """ascii.read(path, format='fixed_width') parsed once per file state (inode, size, mtime_ns, taken before the
+    read, so a file changed while reading is parsed again next time); returns a copy. Not stat-able: plain read."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ascii.read(path, format='fixed_width')
+    stamp = (st.st_ino, st.st_size, st.st_mtime_ns)
+    cached = _SUMMARY_CACHE.get(str(path))
+    if cached is None or cached[0] != stamp:
+        cached = (stamp, ascii.read(path, format='fixed_width'))
+        _SUMMARY_CACHE[str(path)] = cached
+    return cached[1].copy()
 #%%
 class SkyCatalog:
     """
@@ -629,7 +646,7 @@ class SkyCatalog:
         """
 
         try:
-            catalog_summary_tbl = ascii.read(self.summary_path, format='fixed_width')
+            catalog_summary_tbl = _read_summary(self.summary_path)
             catalog_coords = SkyCoord(ra=catalog_summary_tbl['ra'], 
                                       dec=catalog_summary_tbl['dec'], 
                                       unit=(u.deg, u.deg))
@@ -680,7 +697,7 @@ class SkyCatalog:
 
     def _get_cataloginfo_by_objname(self, objname, catalog_type, catalog_version):
         catalog_summary_file = os.path.join(self.helper.config['CATALOG_DIR'], 'summary.ascii_fixed_width')
-        catalog_summary_tbl = ascii.read(catalog_summary_file, format = 'fixed_width')
+        catalog_summary_tbl = _read_summary(catalog_summary_file)
         
         idx = (catalog_summary_tbl['objname'] == objname) & (catalog_summary_tbl['catalog_type'] == catalog_type) & (catalog_summary_tbl['catalog_version'] == catalog_version)
         if np.sum(idx) > 0:

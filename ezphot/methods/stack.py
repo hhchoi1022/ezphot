@@ -28,6 +28,36 @@ from ezphot.methods import Reproject
 from ezphot.methods import BackgroundGenerator
 #%%
 helper = Helper()
+# c(N) = N x Var(median of N iid unit-normal values) = Var(median) / Var(mean), N = 0..100 (index N; 0 unused).
+# Exact: normal order statistics by numerical integration (odd N = 2m + 1: E[X_(m+1)^2]; even N = 2m:
+# (E[X_(m)^2] + E[X_(m+1)^2] + 2 E[X_(m) X_(m+1)]) / 4), 6 decimals. 1 for N <= 2, -> pi/2 for large N (1.253^2);
+# not monotonic: an even N is below its odd neighbours (the mean of the two middle values).
+_MEDIAN_VAR_FACTOR = (float("nan"),
+                       1.0, 1.0, 1.346013, 1.192798, 1.434168, 1.288456, 1.473128, 1.345447,
+                       1.494912, 1.383264, 1.508787, 1.410194, 1.518387, 1.43035, 1.52542, 1.446003,
+                       1.530792, 1.458513, 1.535029, 1.468741, 1.538455, 1.477258, 1.541283, 1.484463,
+                       1.543656, 1.490635, 1.545677, 1.495984, 1.547418, 1.500663, 1.548933, 1.50479,
+                       1.550264, 1.508459, 1.551442, 1.511741, 1.552492, 1.514694, 1.553435, 1.517366,
+                       1.554285, 1.519795, 1.555056, 1.522013, 1.555758, 1.524046, 1.5564, 1.525916,
+                       1.556989, 1.527642, 1.557532, 1.52924, 1.558034, 1.530724, 1.5585, 1.532106,
+                       1.558932, 1.533395, 1.559336, 1.534602, 1.559713, 1.535733, 1.560065, 1.536795,
+                       1.560396, 1.537795, 1.560708, 1.538738, 1.561001, 1.539628, 1.561277, 1.54047,
+                       1.561539, 1.541268, 1.561786, 1.542025, 1.562021, 1.542744, 1.562243, 1.543428,
+                       1.562455, 1.54408, 1.562656, 1.544701, 1.562848, 1.545294, 1.563031, 1.545861,
+                       1.563206, 1.546403, 1.563373, 1.546921, 1.563533, 1.547419, 1.563686, 1.547896,
+                       1.563833, 1.548354, 1.563974, 1.548794,)
+
+
+def _median_var_factor(n):
+    """c(N) of _MEDIAN_VAR_FACTOR per element of the integer array n; N > 100: pi/2 - 0.674 / N (odd N) or
+    pi/2 - 2.244 / (N + 2) (even N), within 3e-6 of the exact values at N = 99, 100. NaN for N <= 0."""
+    n = np.asarray(n)
+    table = np.asarray(_MEDIAN_VAR_FACTOR)
+    nf = np.maximum(n, 1).astype(np.float64)
+    large = np.where(n % 2 == 1, np.pi / 2 - 0.674 / nf, np.pi / 2 - 2.244 / (nf + 2))
+    c = np.where(n < len(table), table[np.clip(n, 0, len(table) - 1)], large)
+    return np.where(n > 0, c, np.nan)
+
 def _sigma_clip_mask(stack, sigma):
     """Per pixel, True for the finite values with |x - mean| < sigma x std (NaN-ignoring mean and std). Where that keeps
     none (std 0, e.g. a single value), all finite values are kept."""
@@ -43,7 +73,8 @@ def combine_patch(patch_tuple, combine_method='mean', clip_method='sigma', sigma
     see Reproject.reproject weight0_tonan; inf counts as NaN). clip 'sigma': _sigma_clip_mask. clip 'extrema': drop the
     nlow lowest and nhigh highest finite values of each pixel (all its finite values when fewer than nlow + nhigh + 1).
     combine 'mean' is always a sigma-clipped mean (after the extrema clip if one is given). n = finite values left per
-    pixel: rms 'mean' sqrt(sum sigma_i^2) / n, 'median' nanmedian(sigma_i) / sqrt(n), 'weighted' sqrt(1 / sum w_i).
+    pixel: rms 'mean' sqrt(sum sigma_i^2) / n, 'median' sqrt(c(N) / N) nanmedian(sigma_i) (c = _median_var_factor;
+    N = finite values before the clip for an extrema clip with nlow == nhigh, else n), 'weighted' sqrt(1 / sum w_i).
     Pixels with n = 0 are NaN in the image and rms."""
     (i_start, i_end, j_start, j_end, tile_stack, bkgrms_stack) = patch_tuple
 
@@ -125,8 +156,12 @@ def combine_patch(patch_tuple, combine_method='mean', clip_method='sigma', sigma
                 combined_rms = np.sqrt(1.0 / np.where(weight_total > 0, weight_total, np.nan))
 
             elif combine_method.lower() == 'median':
-                # Approximation for standard error of median: ?_combined ? 1.253 / sqrt(N) * median(?_i)
-                combined_rms = 1 / np.sqrt(n.astype(np.float64)) * np.nanmedian(clipped_rms, axis=0)
+                # Standard error of the median of N values with equal Gaussian noise: sqrt(c(N) / N) * median(sigma_i)
+                # (c(N) = _median_var_factor, pi/2 only for large N). N = finite values before a symmetric extrema
+                # clip (dropping as many lowest as highest leaves the median of all N unchanged), else after the clip.
+                symmetric_extrema = clip_method is not None and clip_method.lower() == 'extrema' and nlow == nhigh
+                n_median = n_finite if symmetric_extrema else n
+                combined_rms = np.sqrt(_median_var_factor(n_median) / n_median) * np.nanmedian(clipped_rms, axis=0)
 
             else:
                 combined_rms = None
@@ -816,7 +851,7 @@ class Stack:
                 combined_header['EGAIN'] = egain_in * N
 
             elif combine_type.lower() == 'median':
-                combined_header['EGAIN'] = egain_in * (2.0 * N / np.pi)
+                combined_header['EGAIN'] = egain_in * N / float(_median_var_factor(N))   # Var(median) = c(N) Var(mean)
 
             elif combine_type.lower() == 'weighted':
                 combined_header['EGAIN'] = egain_in * N  # only valid for equal-weight case

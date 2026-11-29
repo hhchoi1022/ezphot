@@ -1176,7 +1176,8 @@ class ImageMethod:
                                 save_refcat: bool = True,
                                 save_image: bool = True,
                                 zp_map: str = 'plane+r2+r4',
-                                zp_map_min_stars: int = 30
+                                zp_map_min_stars: int = 30,
+                                strict: bool = True   # too few reference stars -> InsufficientReferenceStarsError
                                 ):
         
         from ezphot.methods import PhotometricCalibration
@@ -1229,7 +1230,8 @@ class ImageMethod:
             save_refcat = save_refcat,
             save_image = save_image,
             zp_map = zp_map,
-            zp_map_min_stars = zp_map_min_stars)
+            zp_map_min_stars = zp_map_min_stars,
+            strict = strict)
         
         return result
     
@@ -1367,8 +1369,8 @@ class ImageMethod:
             
             # Photometry configuration
             detection_sigma: float = 1.5,
-            aperture_diameter_arcsec: List[float] = [5, 7, 10],
-            aperture_diameter_seeing: List[float] = [3.5, 4.5],
+            aperture_diameter_arcsec: List[float] = [3, 5, 7, 10, 15],   # science apertures: index k = header ZP_APER_k
+            aperture_diameter_seeing: List[float] = [2.5, 3.5],
             kron_factor: float = 1.5,
             catalog_type: str = 'GAIAXP',
             

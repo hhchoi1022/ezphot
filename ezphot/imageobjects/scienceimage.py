@@ -189,8 +189,51 @@ class ScienceImage(BaseImage, ImageMethod):
         self.save_info()
         self.path = self.savepath.savepath  # Update path to saved file
         self.loaded = True
-        
-    def remove(self, 
+        self._data_unsaved = False
+
+    def write_header(self, verbose: bool = True):
+        """Write only the header of this ScienceImage to its file, when the data on disk are already its data.
+
+        When savepath is an existing file that is this image's own file (self.path), the data were not replaced in
+        memory since they were loaded or last written (data setter), the file has one HDU and the structural
+        keywords write() would write (SIMPLE, BITPIX, NAXIS, NAXISn, EXTEND, BZERO, BSCALE, BLANK, GROUPS, PCOUNT,
+        GCOUNT) equal the file's, the primary header on disk becomes the header write() would write
+        (fits.PrimaryHDU(self.data, self.header).header, as fits.writeto builds it) through
+        fits.open(mode='update'); the pixels are not read or written (a header that needs more 2880-byte blocks
+        makes astropy rewrite the file). Otherwise write(). Data edited in place (img.data[...] = ...) are not
+        detected: call write() after such edits. The .info file, path and the 'Saved' message are as in write().
+
+        Parameters
+        ----------
+        verbose : bool, optional
+            Whether to print the 'Saved' message.
+
+        Returns
+        -------
+        None
+        """
+        savepath = self.savepath.savepath
+        if (savepath is None or not Path(savepath).is_file() or Path(self.path) != Path(savepath)
+                or getattr(self, '_data_unsaved', False) or self.data is None or 'GROUPS' in self.header):
+            return self.write(verbose = verbose)
+        new_header = fits.PrimaryHDU(data = self.data, header = self.header).header   # as fits.writeto, no pixel access
+        with fits.open(savepath) as hdul:   # read-only look first: a mismatch leaves the file untouched
+            n_hdu = len(hdul)
+            disk_header = hdul[0].header
+        naxis = max(int(new_header.get('NAXIS', 0)), int(disk_header.get('NAXIS', 0)))
+        structural = ['SIMPLE', 'BITPIX', 'NAXIS', 'EXTEND', 'BZERO', 'BSCALE', 'BLANK', 'GROUPS', 'PCOUNT', 'GCOUNT'] + \
+                     [f'NAXIS{i}' for i in range(1, naxis + 1)]
+        if n_hdu != 1 or any((k in new_header) != (k in disk_header) or new_header.get(k) != disk_header.get(k)
+                             for k in structural):
+            return self.write(verbose = verbose)
+        with fits.open(savepath, mode = 'update') as hdul:   # output_verify 'exception' on close, as fits.writeto
+            hdul[0].header = new_header
+        self.helper.print(f'Saved: {savepath}', verbose)
+        self.save_info()
+        self.path = savepath
+        self.loaded = True
+
+    def remove(self,
             remove_main: bool = True, 
             remove_connected_files: bool = True,
             skip_patterns: list = [],

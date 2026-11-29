@@ -799,7 +799,34 @@ class Catalog:
                 connected.add(p)
 
         return connected
-        
+
+    @staticmethod
+    def _is_plain_basic(path) -> bool:
+        """True when the file starts like the plain whitespace table Catalog.write ('ascii') writes, for which the
+        list below ends in 'ascii' guessing FastBasic, the reader 'ascii.basic' uses: 'fits' (no SIMPLE card) and
+        'ascii.sextractor' (no '#' header) fail, and of the guesses before FastBasic ECSV needs '# %ECSV', RST a line of
+        '=' and FixedWidthTwoLine a second line of one character. So: first line ASCII, not '#' (SExtractor
+        ASCII_HEAD, ECSV, comments) or 'SIMPLE' (FITS), no , | tab or quote, at least two names and none a number
+        (the guess's strict names); second line with at least two different characters."""
+        try:
+            with open(path, 'rb') as f:
+                lines = [f.readline(65536).decode('ascii').strip('\r\n') for _ in range(2)]
+        except (OSError, UnicodeDecodeError):
+            return False
+        first, second = lines
+        if first.lstrip().startswith('#') or first.startswith('SIMPLE') or any(c in first for c in ',|\t"\''):
+            return False
+        names = first.split()
+        if len(names) < 2 or len(set(''.join(second.split()))) < 2:
+            return False
+        for name in names:
+            try:
+                float(name)
+                return False
+            except ValueError:
+                continue
+        return True
+
     @property
     def data(self):
         """Lazy-load table data from path by trying multiple formats."""
@@ -814,6 +841,8 @@ class Catalog:
                 'ascii.tab',
                 'ascii.fast_no_header',
             ]
+            if self._is_plain_basic(self.path):   # ~2x faster than reaching 'ascii' (guessing) through the list
+                tried_formats = ['ascii.basic'] + tried_formats
             for fmt in tried_formats:
                 try:
                     self._data = Table.read(self.path, format=fmt)

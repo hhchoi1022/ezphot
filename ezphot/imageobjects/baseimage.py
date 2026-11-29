@@ -67,6 +67,26 @@ from ezphot.error import *
 #         return logger
     
 #%%
+# Header keywords astropy.wcs.WCS(header) can read, as prefixes (a superset): wcslib's image-header parser
+# with relax=True (core WCS + alternates, time/observer/spectral/auxiliary keys, distortions) and astropy's
+# own NAXIS, SIP and distortion-paper reads; legacy DSS plate / IRAF keys are added as insurance. A card outside
+# these cannot change WCS(header).
+_WCS_KEY_PREFIXES = (
+    'NAXIS', 'WCS', 'CTYPE', 'CUNIT', 'CRPIX', 'CRVAL', 'CDELT', 'CROTA', 'CD', 'PC', 'PV', 'PS', 'PROJP',
+    'CNAME', 'CRDER', 'CSYER', 'CZPHS', 'CPERI', 'LONPOLE', 'LONGPOLE', 'LATPOLE', 'REST', 'RADESYS', 'RADECSYS',
+    'EQUINOX', 'EPOCH', 'SPECSYS', 'SSYS', 'VELOSYS', 'VSOURCE', 'ZSOURCE', 'VELANGL', 'VELREF',
+    'DATE', 'MJD', 'JD', 'BEPOCH', 'JEPOCH', 'TIME', 'TIMSYER', 'TIMRDER', 'TREF', 'TRPOS', 'TSTART', 'TSTOP',
+    'XPOSURE', 'TELAPSE', 'PLEPHEM', 'OBSGEO', 'OBSORBIT',
+    'RSUN_REF', 'DSUN_OBS', 'CRLN_OBS', 'CRLT_OBS', 'HGLN_OBS', 'HGLT_OBS', 'BLON_OBS', 'BLAT_OBS', 'BDIS_OBS',
+    'A_', 'B_', 'C_RADIUS', 'AP_', 'BP_', 'CPDIS', 'CQDIS', 'CPERR', 'CQERR', 'DVERR', 'DP', 'DQ', 'D2IM', 'AXISCORR',
+    'PLT', 'PPO', 'AMD', 'CNPIX', 'XPIXELSZ', 'YPIXELSZ', 'WAT', 'LTV', 'LTM',
+)
+
+def _wcs_signature(header):
+    """(keyword, type, value) of every WCS-readable card, in header order: equal signatures give equal WCS(header)."""
+    return tuple((card.keyword, type(card.value), card.value)
+                 for card in header.cards if card.keyword.startswith(_WCS_KEY_PREFIXES))
+
 class BaseImage(Configuration):
     """Base class for loading, managing, and inspecting FITS images.
 
@@ -110,6 +130,13 @@ class BaseImage(Configuration):
             super().__init__(telkey = self.telkey)
         except (ValueError, FileNotFoundError):
             super().__init__(telkey = None)
+
+    def __getstate__(self):
+        # Pickling (e.g. to worker processes) drops the cached WCS: a pickled WCS is rebuilt through to_fits(),
+        # not the same object as WCS(header), and the cache is rebuilt on first use anyway.
+        state = self.__dict__.copy()
+        state.pop('_wcs_cache', None)
+        return state
 
     def rename(self, new_name: str, verbose: bool = True):
         """Rename the image file and update the internal path.
@@ -646,6 +673,7 @@ class BaseImage(Configuration):
     @data.setter
     def data(self, value):
         self._data = value
+        self._data_unsaved = True   # replaced in memory: write_header() writes the whole file until write()
 
     @property
     def header(self):
@@ -660,6 +688,7 @@ class BaseImage(Configuration):
     @header.setter
     def header(self, value):
         self._header = value
+        self._wcs_cache = None
          
     @property
     def is_data_loaded(self):
@@ -1027,7 +1056,26 @@ class BaseImage(Configuration):
     def wcs(self):
         """WCS information of the image."""
         try:
-            wcs = WCS(self.header)
+            # WCS(header) serialises and parses the whole header (~40 ms): reuse the last one while the
+            # WCS-readable cards are unchanged, handing out deep copies so callers cannot alter the cache.
+            header = self.header
+            try:
+                signature = _wcs_signature(header) if isinstance(header, Header) else None
+            except Exception:
+                signature = None
+            cache = getattr(self, '_wcs_cache', None)
+            wcs = None
+            if signature is not None and cache is not None and cache[0] == signature:
+                try:
+                    wcs = cache[1].deepcopy()
+                except Exception:
+                    wcs = None   # copy failed: rebuild from the header below
+            if wcs is None:
+                wcs = WCS(header)
+                try:
+                    self._wcs_cache = None if signature is None else (signature, wcs.deepcopy())
+                except Exception:
+                    self._wcs_cache = None   # no cache; the WCS just built is still returned
             if self.imgtype.upper() in ['BIAS', 'DARK', 'FLAT']:
                 raise ValueError("WCS is not available for bias, dark, or flat images.")
             # Drop stale SIP distortion left over from a previous (astrometry.net)

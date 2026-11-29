@@ -39,3 +39,9 @@ class MaskingError(Exception):
 class OutofCoverageError(Exception):
     """Raised when the requested position is outside the image coverage."""
     pass
+
+
+class InsufficientReferenceStarsError(ValueError):
+    """Raised by PhotometricCalibration.photometric_calibration (strict=True) when fewer than min_number_of_sources
+    reference stars are left after its selection retries: no zero point is computed."""
+    pass

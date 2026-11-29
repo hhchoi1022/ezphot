@@ -1,5 +1,139 @@
 # Changelog
 
+## 0.14.0 (2026-11-29)
+(0.14.0: 파괴적 변경 셋(DIA 카탈로그 구멍 열의 뜻, 기준성이 모자란 photcal의 예외, photcal save_image가 헤더만 쓰는 경우)과 수치 변경 여러 개, 속도 개선(소스 마스크 문턱이 1e-6 수준으로 움직이는 것 하나 말고는 수치·출력 동일).) 사용처가 확인할 것:
+DIA `sub_*.cat`·`.candidate`·`.transient`의 `*_APER_k`를 읽는 코드(열 뜻 변경), IMAGE 방향 차영상의 ZP, median 스택의 오차·검출 수·`EGAIN`,
+기준성이 모자란 프레임의 처리(이제 실패), DIA 후보 수(0이 아닌 값이 나옴),
+photcal `save_image=True`가 savepath의 자기 파일에는 헤더만 쓰는 것(배열을 메모리에서 제자리 수정했다면 photcal 전에 `write()`).
+### 파괴적
+- `Subtract.find_transients`·`ImageMethod.DIA`(dia 레시피 포함): 개구 기본값 `aperture_diameter_arcsec` `[5, 7, 10]` → `[3, 5, 7, 10, 15]`,
+  `aperture_diameter_seeing` `[3.5, 4.5]` → `[2.5, 3.5]`(science 측광 `AperturePhotometry.sex_photometry`·`recipes.defaults.PHOTOMETRY`와 같은 목록).
+  DIA SExtractor 카탈로그(`sub_<name>.fits.cat`, `.candidate`, `.transient`)의 `MAG_APER_k`·`MAGSKY_APER_k`·`UL*_APER_k` 등의 k가 science 목록의 인덱스가 되어
+  차영상 헤더 `ZP_APER_k`(science 값)와 같은 구멍을 가리킨다: `APER_3` = 10″, 열이 `APER_6`까지 7개(이전 5개; 아래 「수정」의 마스크 param 수정과 함께).
+  이전에는 `APER` = 5″ … `APER_2` = 10″, `APER_3` = 3.5 × seeing, `APER_4` = 4.5 × seeing에 science의 같은 인덱스 ZP(3″, 5″, 7″, 10″, 15″의 ZP)가 붙어,
+  예컨대 `MAGSKY_APER_3`(3.5 × seeing 구멍에 10″ ZP)은 감사 표본에서 중앙값 +42 mmag(IMAGE 방향 +72, 최대 +278) 어긋나 있었다.
+  0.13.x 이하가 만든 DIA 카탈로그는 옛 구멍 그대로이니 섞지 않는다. 같은 기본값을 쓰는 DIA 내부 재투영 science·reference의 rough 측광(transient 기준·hotpants 인자용)도
+  구멍 목록이 바뀐다(그 ZP는 헤더에 쓰지 않음). forced `sub_*.circ.cat`(`defaults.FORCED_PHOTOMETRY`)은 그대로. reverse pass(`[6, 9, 12]`, 기본 꺼짐)는 목록은 그대로이고
+  카탈로그 구멍 열이 3개가 된다(이전에는 param 벡터 5개와 구멍 3개가 어긋났다; 위치 매칭에만 쓰여 결과와 무관).
+- `PhotometricCalibration.photometric_calibration`: 새 인자 `strict=True`(마지막). 재시도 5회 뒤에도 기준성이 `min_number_of_sources`보다 적으면
+  새 예외 `ezphot.error.InsufficientReferenceStarsError`(`ValueError` 하위)를 낸다. 기본값으로 부르던 기존 호출이 이런 프레임에서 이제 예외를 받는다(그래서 파괴적).
+  이전에는 별 1–9개로 ZP를 정하고 성공(1개면 `ZPERR` 0; 감사: 운영 5699행 중 4행 n_ref=1, 동료 대비 ZP −1.20…+0.50 mag), 0개면 그림을 켰을 때 `ZeroDivisionError`,
+  껐을 때 ZP 키 없이 성공해 헤더의 이전 ZP가 요약에 남았다. 틀린 결과를 내는 경로라 deprecation 없이 바꿨다. `strict=False`면 이전 동작.
+  `ImageMethod.photometric_calibration`도 같은 인자를 넘긴다.
+  예외는 ZP 계산·헤더 갱신·그림·파일 쓰기 전에 난다. 그래서 photcal 자신은 헤더·FITS·카탈로그 ZP 열·`.refcat`을 쓰지 않는다.
+  다만 그림을 켰으면 재시도 중 별 선택 그림은 이미 저장돼 있을 수 있고, 같은 영상의 앞 단계 산출물은 그대로 남는다.
+  레시피 영향: process_images·stack(스택 영상)·forced_photometry `reference_stars`·`--psf`의 `ZP_PSF`(`PSFPhotometry.calibrate_zp`)는 그 영상이 실패 행이 된다
+  (`error='InsufficientReferenceStarsError: …'`). process_images에서 남는 것은 그 패스의 `.cat`(ZP 열 없음)·마스크·배경이고,
+  2차 패스에서 실패하면 1차 photcal이 쓴 영상 헤더 ZP·`.refcat`·1차 그림도 남는다(실패 행이라 이후 레시피는 쓰지 않는다).
+  DIA 내부 재투영 science·reference의 rough photcal 두 곳은 `strict=False`로 이전처럼 진행한다.
+- `PhotometricCalibration.photometric_calibration(save_image=True)`(기본)이 ScienceImage를 저장할 때, 그 영상이 savepath의 자기 파일이고 data setter로 바꾸지 않았으면 헤더만 쓴다(`ScienceImage.write_header`, 아래 「추가」). 그래서 photcal 전에 배열을 제자리에서 고치고(`img.data[...] = …`) 저장하지 않은 경우, 이전과 달리 그 데이터 변경은 디스크에 쓰이지 않는다. 데이터를 바꿨다면 photcal 전에 `write()`를 부른다. ezphot 레시피·내부 호출에는 해당 경우가 없다(speed7 호출자 조사).
+### 수치 변경
+- `Subtract.find_transients`: convim `i`(`CONVOL00=IMAGE`, science가 reference보다 선명할 때 auto가 고름)이면 `sub_`를 만든 직후, 측광 전에
+  차영상 헤더 `ZP_APER_k`에 ΔZP_k = 2.5 log10(중앙값 F_conv,k / F_sci,k)를 더한다. hotpants `-n i`(기본 normim)는 `sub_`를 science 플럭스 스케일로 두지만 PSF는
+  reference PSF라서, science PSF의 구멍 손실로 정한 science ZP를 그대로 쓰면 `sub_`의 구멍 등급이 어둡게 나왔다(감사: forced 10″ 중앙값 +9–12 mmag, 최대 약 +29).
+  F는 `conv_<name>`(hotpants가 convolve한 science, science 플럭스 스케일)과 `sci_<name>`에서 같은 별(DIA 내부 재투영 science rough photcal이 고른 기준성: 밝고 고립·FLAGS 0;
+  상자 안 픽셀이 유한하고 hotpants 채움값이 없는 별)의 구멍 합 − 고리(15″ 또는 최대 반경 + 5″부터 10″ 폭) 3σ 클립 평균 × 면적.
+  구멍 지름은 DIA 구멍 목록(seeing 배수는 science `SEEING`). 헤더 새 카드: `HIERARCH ZPSCI_APER_k`(보정 전 science 값), `HIERARCH DZPCONV_APER_k`(ΔZP),
+  `ZPCONVN`(잰 별 수), `ZPCONV`(`APPLIED` 모두 보정 | `PARTIAL` 일부 | `SKIPPED` 없음; 빠진 구멍·이유는 주석). 구멍마다 별 10개 미만이거나 중앙값 비가
+  [0.5, 1.05] 밖이면 그 구멍만 science ZP를 두고(그 구멍의 `ZPSCI_`/`DZPCONV_` 카드 없음) 경고 한 줄. 측정 중 오류는 `SKIPPED`와 경고로 남고 DIA는 계속한다.
+  `ZPERR_APER_k`는 그대로. 반영되는 곳: `sub_*.cat`·`.candidate`·`.transient`의 ZP 열과 `MAGSKY_*`, dia·forced(`calibrate='header'`)의 차영상 `MAGSKY_APER_k`·`UL5SKY_APER_k`(밝아짐).
+  예(V3, T20479 7DT14 m575 IMAGE, KSUM00 1.4956, 별 413개, `ZPCONV='APPLIED'`): ΔZP 3″ −374, 5″ −142, 10″ −15.4, 15″ −2.3 mmag(구멍이 클수록 0에 가까움, seeing 구멍도 같은 곡선 위);
+  forced `MAGSKY_APER_3`이 정확히 `DZPCONV_APER_3`만큼 밝아졌다. convim `t`(같은 V3의 m450)는 바뀌지 않는다.
+  옛 `sub_` 파일(헤더에 `ZPCONV` 없음)은 고치지 않는다.
+- `Subtract.find_transients`의 음수 검출 pass: 반전 영상이 늘 새로 쓰이고(`inv_<name>`; 강제 종료로 남은 옛 파일은 덮어쓰며, 끝에 지움) 그 영상에서 SExtractor가 돈다.
+  이전(894fc6d부터)에는 `ScienceImage.savepath`가 init 때 고정된 `filename`을 써서 반전 데이터가 디스크에 쓰이지 않고 양수 `sub_`로 SExtractor가 돌아,
+  후보가 자기 자신과 매칭되어 `.candidate`·`.transient`가 늘 비었다(감사: DIA 549건 모두 0). 이제 후보·transient 수(dia 요약 `n_candidates`·`n_transients`)가 0이 아닐 수 있다
+  (V3 예: T20479 m575 30·19, m450 7·1; 실제 천체인지는 스탬프로 확인하지 않았고 음수 플럭스 행·가장자리 몰림이 일부 있다).
+  DIA 1회당 약 5 s 늘어난다(`inv_` 쓰기와 음수 pass SExtractor).
+  부수 수정: `save=False`인 음수 pass가 `sub_*.fits.cat`을 지우던 것도 없어진다.
+  걸러진 뒤 후보가 0개여도 `save=True`면 `.candidate`(그리고 `reject_variable_sources`면 `.transient`)를 0행으로 다시 써서, 음수 pass 전 후보가 든 파일이 남지 않는다.
+- `Stack.stack_multiprocess`(`ImageSet.stack`, stack 레시피; median): 결합 bkgrms = sqrt(c(N)/N) × median(σ_i), c(N) = N·Var(median of N) / Var(단위 정규)의 정확값(정규 순서통계 수치적분,
+  N ≤ 100 표, 그 위 근사식, N → ∞에서 π/2). N은 픽셀마다 클립 전 유한값 수(대칭 extrema 클립은 median을 바꾸지 않으므로), 그 밖의 클립은 클립 후 수.
+  이전 median(σ)/√n(n = 클립 후 수)에 대한 비: N=3 ×1.160, 4 ×1.092, 5(extrema) ×0.928, 6 ×0.927, 8 ×1.004, 10 ×1.052.
+  바뀌는 것(V3, N=3 스택): bkgrms 맵(×1.160), 그 맵을 쓰는 검출 문턱(`THRESHOLD` ×1.160) → 카탈로그 행 수(4236 → 3842, −9 %), `FLUXERR_*`/`MAGERR_*`(등급 분위별 비 0.96–1.13,
+  어두울수록 1.16 쪽), 그에 따른 기준성 선택(`n_ref`, ZP는 수 mmag 이내). `SKYSIG`·`UL5SKY_*`는 SExtractor 전역 RMS에서 오므로 bkgrms 맵 계수로는 바뀌지 않는다(ZP·SEEING이 움직인 만큼만).
+  스택 헤더 `EGAIN`(median): 첫 프레임 EGAIN × 2N/π → × N/c(N). 곱하는 배율: N=3 1.910 → 2.229, 4 2.546 → 3.353, 5 3.183 → 3.486, 6 3.820 → 4.657
+  (V3 N=3 스택 실측: `EGAIN` 0.4893 → 0.5710, ×1.167). mean·weighted·sum은 그대로.
+  같은 함수로 median 결합하는 master bias·dark·flat(`preprocess`)도 헤더 `EGAIN`만 같은 식으로 바뀐다(N=9 배율 5.73 → 6.02; bkgrms 없음).
+- `MaskGenerator.mask_sources`(`ImageMethod.calculate_sourcemask`, process_images·stack의 소스 마스크; 속도): 검출 문턱을 photutils `detect_threshold`와 같은 뜻
+  (마스크 밖 유한 픽셀의 sigma-clip 평균 + nsigma × sigma-clip 표준편차, σ·반복 횟수 그대로)으로 계산하되, sigma-clip을 float64 1-D 사본에서 astropy C 경로(axis 지정)로 돈다
+  (이전: float32 영상 그대로의 느린 경로). 문턱값이 아주 조금 움직인다: T05785 1장 벤치에서 상대 −5.5e-7(약 0.00002 ADU), 문턱 위 픽셀 판정 6개 차이.
+  그 때문에 소스 하나의 면적·중심이 바뀌면 마스크 원 반경이 달라져 소스 마스크(`.srcmask`)가 몇 픽셀 다를 수 있고, 그 마스크를 쓰는 배경·오차 맵과
+  카탈로그·ZP가 따라 아주 조금 움직일 수 있다(V3: T05785·T10796 7DT m500 각 1장에서는 srcmask를 포함한 모든 산출물·요약이 바이트 동일 — 문턱 차이가 결과에 나타나지 않았다; T05785 8장(7DT03 m500·m525, 7DT02 m450) 0.13.5 대비: 2장에서 srcmask 6·90픽셀 차, 그중 1장(m525)만 하류로 번져 n_ref 193 → 192, SEEING +0.0005″, ZP_APER_3 +3.2e-5 mag, forced MAGSKY 약 +3e-5 mag, 나머지 6장 동일). 문턱 비교는 float32 영상 대 float64 스칼라(이전: float64 문턱 배열 — 벤치에서 photutils detect_threshold 반환 dtype float64 확인; 차이의 원인은 비교 방식이 아니라 클립 통계 경로). 이 단계 약 7.5 → 3 s(벤치, 네이티브 대비 5.6 → 3.2 s).
+### 추가
+- `ScienceImage.write_header(verbose=True)`: 영상 파일의 헤더만 쓴다. savepath에 파일이 있고 그것이 이 객체의 파일(`path`)이며, 데이터를 메모리에서 바꾸지 않았고(data
+  setter 이후 `write()` 전이 아님), 파일이 HDU 1개이고, `write()`가 쓸 구조 카드(SIMPLE, BITPIX, NAXIS, NAXISn, EXTEND, BZERO, BSCALE, BLANK, GROUPS, PCOUNT, GCOUNT)가
+  파일과 같으면, `fits.writeto`가 만드는 것과 같은 헤더(`fits.PrimaryHDU(self.data, self.header).header`)로 디스크의 primary 헤더를 바꾼다(`fits.open(mode='update')`,
+  화소는 읽거나 쓰지 않음; 헤더가 2880 B 블록을 더 필요로 하면 astropy가 파일을 다시 쓴다). 그 밖에는 `write()`. `.info`·`path`·'Saved' 출력은 `write()`와 같다.
+  배열을 제자리에서 고친 것(`img.data[...] = …`)은 알아채지 못하므로 그때는 `write()`를 쓴다.
+### 수정
+- `PhotometryHelper.run_sextractor`: `target_mask`(FLAG_IMAGE)를 주면 `sexflag.param`(구멍 벡터 `[5]` 고정)을 그대로 써서 구멍 수가 5개로 잘리거나
+  (구멍이 더 많을 때) 빈 열이 생기던(더 적을 때) 것을 고쳤다. 이제 마스크가 있으면 `sexflag.param`을, 없으면 `sex.param`을 바탕으로 같은 방식으로 `PHOT_APERTURES` 수에 맞춘
+  임시 param을 쓴다(구멍 1개 이하면 이전처럼 바탕 파일 이름). 마스크를 준 `photometry_sex`/`sex_photometry` 전부가 해당한다(DIA `sub_*.cat`·음수·reverse pass,
+  마스크를 넘긴 사용처의 호출). 그래서 `NPIX_APER_k`/`PIXSIZE_APER_k`가 실제 구멍 열과 짝이 맞는다(이전 DIA는 구멍 7개 중 MAG/FLUX 열이 5개뿐이라 `NPIX_APER_5`/`_6`·`PIXSIZE_APER_5`/`_6`이 짝 없이 남았다).
+  마스크 없는 경로(process_images·stack)의 명령·param 내용은 그대로다. 호출자가 `sex_params['PARAMETERS_NAME']`를 주면 마스크가 있어도 이제 그 값을 쓴다(이전: `sexflag.param`으로 덮어씀).
+- `Subtract.find_transients`: 재투영 science의 rough photcal이 예외로 실패하면 이어지는 `NameError`로 원인이 가려지던 것을 고쳤다(transient 기준 CLASS_STAR 하한 0.0, ELONGATION 상한 2.0 사용).
+- `Subtract.find_transients`: reference로 `ScienceImage`를 넘기면 임시 사본이 원래 파일 이름으로 target 폴더에 쓰이고 끝에 지워져, 같은 폴더의 원본 reference와 사이드카가
+  지워질 수 있던 것을 고쳤다(임시 사본은 uuid 이름). `ReferenceImage`(레시피)는 이전에도 영향 없음.
+- `PhotometryHelper.run_astrometry`(in-place, `target_outpath`가 입력과 같은 경로; `Platesolve.solve_astrometry`·`ImageMethod.platesolve`·process_images platesolve 단계):
+  rename 직후부터 명령 조립·solve-field 실패·타임아웃·실행 파일 없음·출력 없음 등 어떤 예외든 `<stem>_tmp.fits`로 옮겨 둔 입력을 원래 이름으로 되돌린다(`os.replace`). 이전에는 성공 여부와 무관하게 지워 입력이 사라졌다
+  (감사: 운영 112장). 성공 판정은 `.solved`와 함께 출력 파일(`--new-fits`)이 있어야 한다(이전: `.solved`만). 성공 경로의 명령·파일 이름은 같다.
+- `recipes.process_images`/`process_image`: 헤더 값(`telname`·`filter`·`obsdate`·`exptime`)을 try 안에서 읽어, 파싱 실패는 그 영상만 `step='load'` 실패 행이 된다(이전: 배치 전체 중단, 요약 없음).
+  요약 열 순서는 그대로.
+- `recipes.process_images`·`recipes.target_photometry`: DataBrowser 검색에서 버리는 파생 접두어 `DERIVED_PREFIXES`에 `sci_`·`ref_`(DIA가 남기는 재투영 science·reference) 추가.
+  dia를 돌린 아카이브 폴더를 다시 process_images하면 이들이 원본처럼 처리되어 stack에 같은 노출이 두 번 들어가고, target_photometry 광도곡선에도 섞일 수 있었다. `--paths`로 준 파일은 이전처럼 거르지 않는다.
+### 변경 (성능 — 수치·출력 동일)
+- process_images 계산 단계 중복 제거. 영상·카탈로그·마스크·배경·오차 맵·헤더(키·값·순서)·요약 CSV는 바뀌지 않는다(V3 T05785·T10796에서 `.fits`·`.cat`·`.refcat`·마스크·bkgmap·bkgrms·요약 CSV 바이트 동일; `.info`는 경로 문자열만 다름).
+  wfm 1장, `--n-proc 1`: 그림 켬 82 → 69 s / 79 → 67 s, `--no-figures` 66 → 53 s / 65 → 52 s(프레임당 약 12–13 s).
+  - BackgroundGenerator.estimate_with_photutils: 바로 앞 호출과 픽셀·마스크(sha1)·설정이 정확히 같으면 Background2D와 global offset을 한 번 재사용한다(calculate_bkg 다음 calculate_bkgrms / calculate_errormap_from_image). 맵 보간, 헤더 갱신, 저장, 그림은 그대로 실행된다. 재사용된 호출에서는 Background2D 생성 경고가 다시 나오지 않고, 반환되는 Background2D는 앞 호출에서 만든 것의 사본이다. 호출마다 영상 해시 비용(61 Mpx에서 약 0.2 s)이 추가된다.
+  - BaseImage.wcs: WCS가 읽는 헤더 카드(키·타입·값)가 바뀌지 않으면 WCS(header)를 다시 만들지 않고 캐시의 deep copy를 반환한다. 반환값을 바꿔도 캐시에 영향이 없고, 헤더를 제자리에서 고치거나 교체해도(platesolve 등) 바로 반영된다. WCS 생성 경고는 다시 만들 때만 나온다. 이미지 객체를 pickle할 때 캐시는 빠진다.
+  - MaskGenerator.mask_sources: SourceCatalog 표를 쓰는 열(area, max_value, centroid)만 계산한다.
+  - SkyCatalogUtility.get_catalogs: 같은 인자이고 요약표·카탈로그 파일(inode, 크기, mtime)이 그대로이면 마지막 아카이브 결과의 복사본을 반환한다(photometric_calibration 1·2차). Vizier 조회 결과는 캐시하지 않는다. 적중한 호출에서는 verbose 출력이 생략된다.
+- 계산 단계 추가 정리(위 「수치 변경」의 `mask_sources` 문턱 말고는 출력 동일 기대; V3 T05785·T10796(wfm, n-proc 1): process_images 영상·카탈로그·마스크·배경·요약 바이트 동일, 2장 105 → 71 s(그림 끔, 장당 약 −17 s, 최대 RSS 3.57 → 3.90 GB); forced 개구 4.3–4.6 → 3.4–3.9 s, `--psf` 6.5–8.1 → 5.8–5.9 s(wall, 결과 동일, 최대 RSS 3.07 → 2.0–2.6 GB)):
+  - MaskGenerator.mask_sources: 소스 분할을 photutils `detect_sources`와 같은 규칙(문턱 초과 & 마스크 밖, 8-연결, `DETECT_MINAREA` 이상, 남은 라벨을 원래 순서대로 1..n)으로
+    scipy `ndimage.label` 한 번 + 픽셀 수(bincount) + 번호표로 만든다(이전: 성분마다 Python 루프). 같은 문턱에서 분할 배열이 같다(T05785 벤치 4.0 → 0.66 s).
+    소스가 없을 때 photutils의 `NoDetectionsWarning`은 더 나오지 않는다(기존 "No sources detected to mask." 출력은 그대로).
+  - BackgroundGenerator.estimate_with_photutils: 재사용하는 호출(calculate_bkgrms)이 배경 지도 보간(zoom, 61 Mpx 약 3.5 s)을 다시 하지 않는다. 캐시에 오프셋·NaN 적용 전 지도를 함께 둔다
+    (프로세스마다 지도 1장, 61 Mpx float32 약 245 MB가 재사용되거나 다음 호출까지 남는다). `BKGVALU`·`BKGSIG` 등 헤더 값은 같다.
+  - BackgroundGenerator의 전역 오프셋(`_estimate_global_offset`, 비공개): sigma-clip 뒤 쓰는 평균만 계산한다(중앙값·표준편차 생략; 이 함수가 돌려주는 std는 sigma-clip 모드에서 NaN, 쓰는 곳 없음).
+  - AperturePhotometry.sex_photometry: 배경을 뺀 영상의 잔차 통계(`[BKG] residual …` 출력용)를 verbose일 때만 계산한다.
+  - SkyCatalog·SkyCatalogUtility: sky catalog 요약표(`CATALOG_DIR/summary.ascii_fixed_width`) 파싱을 파일 상태(inode, 크기, mtime, 읽기 전에 잰 값)마다 한 번만 하고 사본을 돌려준다
+    (get_catalogs, objname·좌표로 카탈로그 정보 찾기). Vizier 조회 뒤 요약표를 고쳐 쓰는 경로는 그대로 읽고 쓴다.
+  - AperturePhotometry.circular_photometry(forced): 픽셀 오차(`calc_total_error`)를 모든 구멍을 담는 상자 안에서만 계산한다(상자 밖은 0, aperture_photometry가 읽지 않음;
+    위치가 유한하지 않으면 이전처럼 영상 전체). 배경을 빼는 경우 원본 영상의 바이트 순서 변환 사본을 더 만들지 않는다.
+  - recipes.forced_photometry(`--psf`): ePSF·PSF 측광에 쓰는 영상·배경·오차 맵(차영상이면 `sub_`·`conv_`도)의 빅엔디안 데이터를 메모리에서 한 번만 네이티브로 바꿔 둔다
+    (`build_epsf`·`psf_photometry`·잡음 비가 각자 사본을 만들던 것). 파일은 건드리지 않는다.
+- 계산 단계 정리 3(출력 동일 기대, 전역 오프셋은 아래 조건; V3: 전역 오프셋 평균은 차이가 난 두 장에서도 이전 경로와 비트 동일(차이는 위 문턱에서 시작); T05785 8장 그림 끔 0.13.5 → 이 버전: n-proc 1 537 → 245 s(장당 67 → 31 s, 2.2배), n-proc 8 80 → 43 s(1.9배), 프로세스 트리 PSS 최고 n1 3.57 → 3.44 GB, n8 25.4 → 20.8 GB; forced 16행 n1 21.0 → 9.1 s, n8 5.7 → 6.1 s, PSS 최고 n1 2.89 → 1.55 GB, n8 15.5 → 7.5 GB):
+  - BackgroundGenerator의 전역 오프셋(`_estimate_global_offset`, 평균 경로): 같은 sigma-clip(중앙값 중심·표준편차 폭, σ, 반복 5)을 astropy C 경로(axis 지정)로 돌리고,
+    `SigmaClippedStats.mean()`과 같은 nanmean으로 평균을 낸다(T05785 벤치 4.9 → 2.4 s, 평균 비트 동일). 중앙값 경로는 그대로.
+    단, C 경로는 마지막 경계를 원래 데이터 전체에 다시 적용하고 이전 경로는 반복마다 줄인 데이터에서 판정하므로, 잘리는 픽셀이 드물게 달라져
+    평균(→ 배경 지도)이 마지막 자리에서 다를 수 있다(V3 바이트 비교로 확인; 다르면 이 항목을 「수치 변경」으로 옮긴다).
+  - BackgroundGenerator.estimate_with_photutils(2D, 캐시 미스): Background2D를 만든 직후 두 저해상도 mesh를 만들고, `background_rms`의 전체 크기 보간(zoom)을
+    프로세스당 스레드 1개에서 시작해 배경 보간·전역 오프셋과 겹친다(scipy zoom은 GIL을 놓는다). 그 결과는 같은 Background2D를 받은
+    다음 `ErrormapGenerator.calculate_errormap_from_image`(calculate_bkgrms, 재사용 호출 포함)가 쓴다. 다른 호출자와 `Background2D.background_rms` 값은 그대로다.
+    오차 맵을 만들지 않는 실행(bkgrms를 받은 stack 경로 등)에서는 이 보간이 쓰이지 않고 CPU만 쓴다(장당 약 3.5 s). 결과 1장(61 Mpx float32 약 245 MB)이 다음 호출까지 남는다.
+    스레드가 실패하면 그 자리에서 이전처럼 다시 계산한다. fork한 자식 프로세스는 부모의 스레드·결과를 쓰지 않는다.
+  - Catalog.data: 첫 줄이 Catalog.write(`'ascii'`)가 쓰는 평범한 공백 구분 머리줄이면(아래 조건) `'ascii.basic'`을 먼저 시도한다. 실패하면 이전 순서
+    (fits, ascii.sextractor, ascii, …). 이런 파일은 이전 순서에서도 'ascii' 추정이 같은 FastBasic 리더로 읽으므로 열·dtype·값이 같다
+    (실제 `.cat`·`.refcat`·`.circ.cat` 20개 벤치 동일, 2.3배). 첫 줄이 `#`(SExtractor ASCII_HEAD, ECSV, 주석)나 `SIMPLE`(FITS)로 시작하거나,
+    `,`·`|`·탭·따옴표가 있거나, 이름이 2개 미만이거나, 숫자로 읽히는 이름이 있거나, 둘째 줄의 문자가 한 종류뿐이면 이전 순서 그대로다.
+- 쓰기량·import 정리(출력 동일 기대; speed6 V3 T05785(wfm, 헤더 갱신은 이전 자동 판정 방식): 산출물·요약·forced 바이트 동일(.info 경로만); 32장 n-proc 16 130 → 103 s, 디스크 쓰기 61.0 → 39.0 GB(장당 1.91 → 1.22 GB; subbkg_ 0.49 + 헤더만 쓰기 약 0.20 GB), 프로세스 트리 PSS 최고 40.3 → 46.1 GB; 2장 n-proc 1 69.0 → 63.9 s; forced 1회 4.7 → 4.2 s, forced_photometry import 2.46 → 1.66 s. write_header로 바꾼 뒤(speed7 V3, 이전 자동 판정 대비): 산출물·요약·forced·DIA(T20479 m575) 동일(T20479 재처리·DIA 헤더의 DATE·iso 경로 카드만 다름), 32장 n16 쓰기량 동일(39.0 GB), 시간·PSS는 측정 잡음 범위):
+  - AperturePhotometry.sex_photometry(`target_bkg` 맵을 줄 때): SExtractor 입력으로만 쓰고 지우는 `subbkg_<name>` 영상(과 `.info`)을 영상 폴더 대신
+    `/dev/shm`(쓰기 가능하고 여유가 영상 크기의 2배 이상일 때), 아니면 시스템 임시 폴더(같은 조건)의 새 하위 폴더(`ezphot_subbkg_*`)에 쓰고,
+    끝나면 예외·SExtractor 실패 때도 그 폴더를 지운다(이전: 실패하면 영상 폴더에 남음). 둘 다 안 되면 이전처럼 영상 폴더에 쓴다(실패 때 남는 것도 이전과 같음).
+    카탈로그·sidecar 위치와 내용은 그대로.
+    `save_fig=True`면(그 그림이 영상 옆에 남으므로) 이전처럼 영상 폴더에 쓴다. 병렬 실행에서는 영상당 약 245 MB(61 Mpx)가 잠깐 RAM(`/dev/shm`)을 쓴다.
+  - PhotometricCalibration.photometric_calibration(`save_image=True`, 기본): 영상은 헤더만 바뀌므로 ScienceImage면 새 `ScienceImage.write_header()`로 쓴다(아래 「추가」).
+    그 영상의 파일이 이미 savepath에 있고(`path` = savepath) 데이터가 메모리에서 바뀌지 않았으면 헤더만, 아니면 이전처럼 영상 전체를 쓴다(process_images·stack 1·2차 photcal,
+    DIA 재투영 science의 rough photcal). ReferenceImage 등 다른 클래스는 이전처럼 전체 쓰기. 사용처 확인: 이 영상을 savepath의 파일에서 읽은 뒤 `img.data[...] = …`처럼
+    배열을 제자리에서 고치고 `save_image=True`로 그 데이터까지 저장되기를 기대했다면, 이제 헤더만 쓰이므로 photcal 전에 `write()`를 부른다(`img.data = …`로 바꾼 경우는 알아채고 전체를 쓴다).
+  - `ezphot.dataobjects`: `PhotometricSpectrum`·`LightCurve`·`Spectrum`(과 그 모듈)을 처음 쓸 때 import한다(PEP 562; specutils·pyphot 등을 import 시점에 불러오지 않음).
+    `ezphot.recipes`: 레시피 함수(`process_images`, `stack`, `dia`, `forced_photometry`, …)를 처음 쓸 때 그 모듈에서 import한다. `from ezphot.recipes import X`,
+    `ezphot.recipes.X`(함수), `import ezphot.recipes.dia`, `python -m ezphot.recipes.<recipe>`는 이전과 같다(함수와 이름이 같은 모듈이 import되어도 `ezphot.recipes.<name>`은
+    이전처럼 함수). `ezphot.recipes.defaults`·`.status`도 이전처럼 바로 접근된다. 레시피 모듈의 HOME 기반 경로(`status.LOG_ROOT`, `visualize.VIZ_ROOT`)는 그 모듈을
+    처음 import할 때 정해진다(이전: `ezphot.recipes` import 때). `python -m ezphot.recipes.<recipe>`의 runpy "found in sys.modules" 경고는 더 나오지 않는다.
+    `import ezphot.dataobjects`만으로 `ezphot.utils`(LightCurve·PhotometricSpectrum이 쓰는 CatalogQuerier)가 불러와지던 부수 효과가 없어진다(필요하면 직접 import).
+
 ## 0.13.5 (2026-11-27)
 (속도.) 기본 설정에서는 시그니처·반환값·카탈로그 열·헤더·레시피 요약·남는 산출물 파일·측광 수치가 그대로다.
 공개 기본값 하나(`recipes.defaults.PHOTOMETRY['save_fig']`)가 바뀐다(아래, 호환).

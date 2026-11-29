@@ -47,7 +47,7 @@ STEP_CONFIG_KEYS = ('circularmask', 'invalidmask', 'sourcemask', 'bkgmap', 'bkgr
 # sections whose save_fig --no-figures turns off (the others already save no figures here).
 FIGURE_CONFIG_KEYS = ('sourcemask', 'bkgmap', 'bkgrms', 'photometry', 'photcal')
 # ezphot writes modified copies with these prefixes; they are not raw inputs.
-DERIVED_PREFIXES = ('align_', 'com_', 'coadd_', 'scale_', 'conv_', 'sub_', 'inv_', 'subbkg_')
+DERIVED_PREFIXES = ('align_', 'com_', 'coadd_', 'scale_', 'conv_', 'sub_', 'inv_', 'subbkg_', 'sci_', 'ref_')
 
 
 def _config(overrides: Optional[dict]) -> dict:
@@ -88,13 +88,16 @@ def process_image(target_img: ScienceImage,
     master_max_days : passed to correct_bdf (do_preprocess only): max_days of the master bias, dark and flat search.
     """
     cfg = _config(config)
-    row = dict(path=str(target_img.path), raw_path=str(target_img.path), telname=target_img.telname, filter=target_img.filter,
-               obsdate=target_img.obsdate, exptime=target_img.exptime,
+    row = dict(path=str(target_img.path), raw_path=str(target_img.path), telname=None, filter=None,
+               obsdate=None, exptime=None,
                success=False, step=None, error=None, n_ref=None)
     for k in D.SUMMARY_HEADER_KEYS:
         row[k] = None
     ivpmask = srcmask = bkg = catalog = refcat = None
     try:
+        row['step'] = 'load'   # header values that do not parse (DATE-OBS, EXPTIME) fail this image only
+        row.update(telname=target_img.telname, filter=target_img.filter, obsdate=target_img.obsdate,
+                   exptime=target_img.exptime)
         if do_preprocess:
             row['step'] = 'correct_bdf'
             target_img = target_img.correct_bdf(save=True, verbose=False, dark_exptime_fallback=dark_exptime_fallback,

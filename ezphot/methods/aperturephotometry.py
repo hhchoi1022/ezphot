@@ -1,5 +1,8 @@
 #%%
 import inspect
+import os
+import shutil
+import tempfile
 from typing import Union, Optional
 from pathlib import Path
 
@@ -28,6 +31,18 @@ from ezphot.imageobjects import (
 )
 from ezphot.dataobjects import Catalog
 from ezphot.utils import *
+
+def _local_tmpdir(nbytes: int):
+    """New private folder (tempfile.mkdtemp) for a temporary file of about nbytes / 2: under /dev/shm (RAM disk) when
+    it is a writable folder with at least nbytes free, else under tempfile.gettempdir() on the same condition; None when
+    neither works (the caller keeps its own folder). The caller removes it."""
+    for base in ('/dev/shm', tempfile.gettempdir()):
+        try:
+            if os.path.isdir(base) and os.access(base, os.W_OK) and shutil.disk_usage(base).free >= nbytes:
+                return Path(tempfile.mkdtemp(prefix='ezphot_subbkg_', dir=base))
+        except OSError:
+            continue
+    return None
 
 #%%
 class AperturePhotometry:
@@ -186,9 +201,9 @@ class AperturePhotometry:
         detection_sigma : float, optional
             The detection sigma for the aperture photometry. Defaults to 5.
         aperture_diameter_arcsec : Union[float, list], optional
-            The aperture diameter in arcseconds. Defaults to [5, 7, 10].
+            The aperture diameter in arcseconds. Defaults to [3, 5, 7, 10, 15].
         aperture_diameter_seeing : Union[float, list], optional
-            The aperture diameter in seeing units. Defaults to [3.5, 4.5].
+            The aperture diameter in seeing units. Defaults to [2.5, 3.5].
         seeing_arcsec : float, optional
             Seeing FWHM [arcsec] for SEEING_FWHM and the seeing-scaled apertures. If None, it is estimated
             from a first SExtractor run; the header SEEING is never read, so the result depends only on the
@@ -252,205 +267,228 @@ class AperturePhotometry:
         
         # If target_bkg is given, subtract background before sextractor
         remove_subbkg = False
-        if target_bkg is not None:
-            if isinstance(target_bkg, (float, int)):
-                sex_params['BACK_TYPE'] = 'MANUAL'
-                sex_params['BACK_VALUE'] = target_bkg
-                target_img_sub = target_img
+        subbkg_tmpdir = None   # local temporary folder of the subbkg_ image (SExtractor input), removed in finally
+        try:
+            if target_bkg is not None:
+                if isinstance(target_bkg, (float, int)):
+                    sex_params['BACK_TYPE'] = 'MANUAL'
+                    sex_params['BACK_VALUE'] = target_bkg
+                    target_img_sub = target_img
+                else:
+                    target_img_sub = self.background.subtract_background(
+                        target_img = target_img,
+                        target_bkg = target_bkg,
+                        save = False,
+                        overwrite = False,
+                        visualize = visualize,
+                        save_fig = save_fig,
+                        verbose = verbose
+                    )
+                    # subbkg_<name> is only SExtractor's input (removed below): write it to a local temporary folder
+                    # (RAM disk when it fits) instead of the image folder; with save_fig its figure stays next to the
+                    # image, so the image is written there as before
+                    image_savedir = getattr(target_img_sub, '_savedir', None)
+                    if not save_fig:
+                        subbkg_tmpdir = _local_tmpdir(2 * target_img_sub.data.nbytes)
+                    if subbkg_tmpdir is not None:
+                        target_img_sub.savedir = subbkg_tmpdir
+                        try:
+                            target_img_sub.write(verbose = verbose)
+                        except OSError as e:   # e.g. ENOSPC: drop the temporary folder, write next to the image as before
+                            self.helper.print(f"[WARNING] subbkg_ image not written to {subbkg_tmpdir} ({e}); writing it to the image folder", verbose)
+                            shutil.rmtree(subbkg_tmpdir, ignore_errors=True)
+                            subbkg_tmpdir = None
+                            target_img_sub.savedir = image_savedir
+                    if subbkg_tmpdir is None:
+                        target_img_sub.write(verbose = verbose)
+                    saturation_level -= target_bkg.info.BKGVALU
+                    img_path = target_img_sub.savepath.savepath
+                    sex_params['BACK_TYPE'] = 'MANUAL'
+                    sex_params['BACK_VALUE'] = 0
+                    remove_subbkg = True
             else:
-                target_img_sub = self.background.subtract_background(
-                    target_img = target_img, 
-                    target_bkg = target_bkg,
-                    save = True,
-                    overwrite = False,
-                    visualize = visualize,
-                    save_fig = save_fig,
-                    verbose = verbose
-                )
-                saturation_level -= target_bkg.info.BKGVALU
-                img_path = target_img_sub.savepath.savepath
-                sex_params['BACK_TYPE'] = 'MANUAL'
-                sex_params['BACK_VALUE'] = 0
-                remove_subbkg = True
-        else:
-            target_img_sub = target_img
-            # No target_bkg: SExtractor estimates the background itself unless the caller set BACK_TYPE MANUAL
-            back_type = next((value for key, value in sex_params.items() if str(key).upper() == 'BACK_TYPE'),
-                             all_sexconfig.get('BACK_TYPE', 'AUTO'))
-            if str(back_type).strip().upper() != 'MANUAL':
-                print(f"[CRITICAL] sex_photometry {target_img.path.name}: target_bkg is None, so SExtractor's internal background (BACK_TYPE {back_type}) is used; "
-                      "it is a mode-type estimate (~2.5*median - 1.5*mean) that under-subtracts a photon-skewed sky and makes faint sources too bright (bias grows with aperture area).\n"
-                      "[CRITICAL] Pass target_bkg (e.g. ImageMethod.calculate_bkg, 5-sigma-clipped mean) or sex_params BACK_TYPE MANUAL; "
-                      "on a background-subtracted/difference image (sky ~0, symmetric noise) the effect is small.")
+                target_img_sub = target_img
+                # No target_bkg: SExtractor estimates the background itself unless the caller set BACK_TYPE MANUAL
+                back_type = next((value for key, value in sex_params.items() if str(key).upper() == 'BACK_TYPE'),
+                                 all_sexconfig.get('BACK_TYPE', 'AUTO'))
+                if str(back_type).strip().upper() != 'MANUAL':
+                    print(f"[CRITICAL] sex_photometry {target_img.path.name}: target_bkg is None, so SExtractor's internal background (BACK_TYPE {back_type}) is used; "
+                          "it is a mode-type estimate (~2.5*median - 1.5*mean) that under-subtracts a photon-skewed sky and makes faint sources too bright (bias grows with aperture area).\n"
+                          "[CRITICAL] Pass target_bkg (e.g. ImageMethod.calculate_bkg, 5-sigma-clipped mean) or sex_params BACK_TYPE MANUAL; "
+                          "on a background-subtracted/difference image (sky ~0, symmetric noise) the effect is small.")
             
-        # Background RMS
-        remove_bkgrms = False
-        if target_bkgrms is not None:
-            if not target_bkgrms.is_saved:
-                target_bkgrms.write(verbose = False)
-                remove_bkgrms = True
-            bkgrms_path = target_bkgrms.savepath.savepath
-        else:
-            bkgrms_path = None
+            # Background RMS
+            remove_bkgrms = False
+            if target_bkgrms is not None:
+                if not target_bkgrms.is_saved:
+                    target_bkgrms.write(verbose = False)
+                    remove_bkgrms = True
+                bkgrms_path = target_bkgrms.savepath.savepath
+            else:
+                bkgrms_path = None
         
-        # Mask
-        remove_mask = False
-        if target_mask is not None:
-            if not target_mask.is_saved:
-                target_mask.write(verbose = False)
-                remove_mask = True
-            mask_path = target_mask.savepath.savepath
-        else:
-            mask_path = None
+            # Mask
+            remove_mask = False
+            if target_mask is not None:
+                if not target_mask.is_saved:
+                    target_mask.write(verbose = False)
+                    remove_mask = True
+                mask_path = target_mask.savepath.savepath
+            else:
+                mask_path = None
                     
-        # First Sextractor run to estimate seeing if not provided
-        if seeing_arcsec is None:
-            result, catalog_first, global_bkgval, global_bkgrms = self.helper.run_sextractor(
+            # First Sextractor run to estimate seeing if not provided
+            if seeing_arcsec is None:
+                result, catalog_first, global_bkgval, global_bkgrms = self.helper.run_sextractor(
+                    target_path = img_path,
+                    sex_configfile = sexconfig_path,
+                    sex_params = {'DETECT_THRESH': 10},
+                    target_mask = mask_path,
+                    target_weight = None,
+                    weight_type = 'MAP_RMS',
+                    target_outpath = cat_path,
+                    return_result = True,
+                    verbose = verbose
+                ) 
+                if not result:
+                    raise RuntimeError('Source extractor is failed.')
+            
+                seeing_estimate = None
+                rough_flags = np.ones(len(catalog_first), dtype=bool)
+                if 'FLAGS' in catalog_first.colnames:
+                    rough_flags = (catalog_first['FLAGS'] == 0)
+                if 'MAG_AUTO' in catalog_first.colnames:
+                    rough_flags &= (catalog_first['MAG_AUTO'] < 0)
+                    rough_flags &= (catalog_first['MAG_AUTO'] > -20)
+                if 'FLUX_MAX' in catalog_first.colnames:
+                    rough_flags &= (catalog_first['FLUX_MAX'] < 60000)
+                if 'ELONGATION' in catalog_first.colnames:
+                    rough_flags &= (catalog_first['ELONGATION'] < 1.3)
+                if 'CLASS_STAR' in catalog_first.colnames:
+                    rough_flags &= (catalog_first['CLASS_STAR'] > 0.2)
+                fwhm_arcsec = catalog_first['FWHM_WORLD'] * 3600
+                rough_flags &= (fwhm_arcsec < 10)
+                rough_flags &= (fwhm_arcsec > 0.5)
+                catalog_filtered = catalog_first[rough_flags]
+                seeing_estimate = max(1.2, np.mean(catalog_filtered['FWHM_WORLD']) * 3600)
+            else:
+                seeing_estimate = seeing_arcsec
+        
+            if "SEEING_FWHM" not in sex_params.keys():
+                sex_params['SEEING_FWHM'] = '%.2f' %seeing_estimate   
+            pixelscale = np.mean(target_img.pixelscale)         
+            sex_params['PIXEL_SCALE'] = pixelscale
+        
+            all_apertures = []
+            aperture_diameter_arcsec = np.atleast_1d(aperture_diameter_arcsec)
+            for aperture_size in aperture_diameter_arcsec:
+                all_apertures.append(aperture_size)
+            if aperture_diameter_seeing is not None:
+                aperture_diameter_seeing = np.atleast_1d(aperture_diameter_seeing)
+                for aperture_seeing_ratio in aperture_diameter_seeing:
+                    all_apertures.append(seeing_estimate * aperture_seeing_ratio)
+        
+            aperture_diameter_pixel = ','.join(["%.2f"%(float(size / pixelscale)) for size in all_apertures])
+            sex_params['PHOT_APERTURES'] = aperture_diameter_pixel # This is aperture size in pixel
+            sex_params['SATUR_LEVEL'] = saturation_level
+            sex_params['PHOT_AUTOPARAMS'] = f"{kron_factor},3.5"
+            if 'DETECT_MINAREA' in sex_params.keys():
+                if sex_params['DETECT_MINAREA'] < 3:
+                    sex_params['DETECT_MINAREA'] = 3
+                    self.helper.print(f"[WARNING] DETECT_MINAREA is less than 3. It is set to 3.", verbose)
+            if 'DETECT_THRESH' in sex_params.keys():
+                if sex_params['DETECT_THRESH'] < 1.0:
+                    sex_params['DETECT_THRESH'] = 1.0
+                    self.helper.print('[WARNING] DETECT_THRESH is less than 1.0. It is set to 1.0.', verbose)
+            else:
+                sex_params['DETECT_THRESH'] = detection_sigma
+            
+            # Residual-sky statistics of the background-subtracted frame (sigma-clipped, subsampled; ~0.3 s).
+            # On a photon-skewed (low-count) sky mode < median < mean even for a perfect bkgmap, so any
+            # mode-type estimator applied afterwards (SExtractor LOCAL/AUTO) under-subtracts by (mean - mode).
+            # Only printed, so only computed with verbose.
+            if verbose and target_bkg is not None and not isinstance(target_bkg, (float, int)):
+                sky_stats = self._sky_residual_stats(target_img_sub.data,
+                                                     mask=target_mask.data if target_mask is not None else None)
+                self.helper.print("[BKG] residual after bkgmap (ADU/pix): mean=%+.3f median=%+.3f SEx-mode=%+.3f sigma=%.2f"
+                                  % (sky_stats['mean'], sky_stats['median'], sky_stats['mode'], sky_stats['std']), verbose)
+
+            # LOCAL (annulus_width_arcsec) is rejected at the top; GLOBAL also overrides a user BACKPHOTO_TYPE
+            sex_params['BACKPHOTO_TYPE'] = 'GLOBAL'
+            
+            for key, value in sex_params.items():
+                all_sexconfig[key] = value
+        
+            # Second Sextractor run with the estimated parameters
+            result, catalog, global_bkgval, global_bkgrms = self.helper.run_sextractor(
                 target_path = img_path,
                 sex_configfile = sexconfig_path,
-                sex_params = {'DETECT_THRESH': 10},
+                sex_params = sex_params.copy(),
                 target_mask = mask_path,
-                target_weight = None,
+                target_weight = bkgrms_path,
                 weight_type = 'MAP_RMS',
                 target_outpath = cat_path,
                 return_result = True,
                 verbose = verbose
             ) 
+        
             if not result:
                 raise RuntimeError('Source extractor is failed.')
+        
+            # Modification of the catalog
+            catalog['X_IMAGE'] = catalog['X_IMAGE'] -1 # 0-based index
+            catalog['Y_IMAGE'] = catalog['Y_IMAGE'] -1 # 0-based index
+            catalog['SKYSIG'] = global_bkgrms
+            catalog['SKYVAL'] = global_bkgval
+            catalog['DETECT_THRESH'] = detection_sigma
+
+            # Kron aperture area
+            a = catalog['KRON_RADIUS'] * catalog['A_IMAGE']
+            b = catalog['KRON_RADIUS'] * catalog['B_IMAGE']
+            catalog['NPIX_AUTO'] = np.pi * a * b
+
+            # Circular aperture areas
+
+            pixelscale = np.mean(target_img.pixelscale)
+            for i, ap_size_arcsec in enumerate(all_apertures):
+                radius_pixel = ap_size_arcsec / pixelscale / 2
+                area_pixel = np.pi * (radius_pixel)**2
+                npix_colname = 'NPIX_APER' if i == 0 else f'NPIX_APER_{i}'
+                catalog[npix_colname] = np.full(len(catalog), area_pixel)
+                pixsize_colname = 'PIXSIZE_APER' if i == 0 else f'PIXSIZE_APER_{i}'
+                catalog[pixsize_colname] = np.full(len(catalog), ap_size_arcsec / pixelscale)
+
+            target_catalog = Catalog(path = cat_path, catalog_type = 'all', load = False, target_img = target_img) 
+            target_catalog.data = catalog
+        
+            if save:
+                target_catalog.write(verbose = verbose)
+            else:
+                target_catalog.remove(verbose = verbose)
+        
+            if visualize:
+                save_path = None
+                if save_fig:
+                    save_path = str(target_catalog.path) + '.png'
+                self._visualize_objects(target_img=target_img_sub, 
+                                        objects=target_catalog.data, 
+                                        radius_arcsec = 5,
+                                        annulus_inner_radius_arcsec = None,
+                                        annulus_outer_radius_arcsec = None,
+                                        size=1000, 
+                                        plot_entire_image = False,
+                                        save_path = save_path,
+                                        show = visualize)
             
-            seeing_estimate = None
-            rough_flags = np.ones(len(catalog_first), dtype=bool)
-            if 'FLAGS' in catalog_first.colnames:
-                rough_flags = (catalog_first['FLAGS'] == 0)
-            if 'MAG_AUTO' in catalog_first.colnames:
-                rough_flags &= (catalog_first['MAG_AUTO'] < 0)
-                rough_flags &= (catalog_first['MAG_AUTO'] > -20)
-            if 'FLUX_MAX' in catalog_first.colnames:
-                rough_flags &= (catalog_first['FLUX_MAX'] < 60000)
-            if 'ELONGATION' in catalog_first.colnames:
-                rough_flags &= (catalog_first['ELONGATION'] < 1.3)
-            if 'CLASS_STAR' in catalog_first.colnames:
-                rough_flags &= (catalog_first['CLASS_STAR'] > 0.2)
-            fwhm_arcsec = catalog_first['FWHM_WORLD'] * 3600
-            rough_flags &= (fwhm_arcsec < 10)
-            rough_flags &= (fwhm_arcsec > 0.5)
-            catalog_filtered = catalog_first[rough_flags]
-            seeing_estimate = max(1.2, np.mean(catalog_filtered['FWHM_WORLD']) * 3600)
-        else:
-            seeing_estimate = seeing_arcsec
-        
-        if "SEEING_FWHM" not in sex_params.keys():
-            sex_params['SEEING_FWHM'] = '%.2f' %seeing_estimate   
-        pixelscale = np.mean(target_img.pixelscale)         
-        sex_params['PIXEL_SCALE'] = pixelscale
-        
-        all_apertures = []
-        aperture_diameter_arcsec = np.atleast_1d(aperture_diameter_arcsec)
-        for aperture_size in aperture_diameter_arcsec:
-            all_apertures.append(aperture_size)
-        if aperture_diameter_seeing is not None:
-            aperture_diameter_seeing = np.atleast_1d(aperture_diameter_seeing)
-            for aperture_seeing_ratio in aperture_diameter_seeing:
-                all_apertures.append(seeing_estimate * aperture_seeing_ratio)
-        
-        aperture_diameter_pixel = ','.join(["%.2f"%(float(size / pixelscale)) for size in all_apertures])
-        sex_params['PHOT_APERTURES'] = aperture_diameter_pixel # This is aperture size in pixel
-        sex_params['SATUR_LEVEL'] = saturation_level
-        sex_params['PHOT_AUTOPARAMS'] = f"{kron_factor},3.5"
-        if 'DETECT_MINAREA' in sex_params.keys():
-            if sex_params['DETECT_MINAREA'] < 3:
-                sex_params['DETECT_MINAREA'] = 3
-                self.helper.print(f"[WARNING] DETECT_MINAREA is less than 3. It is set to 3.", verbose)
-        if 'DETECT_THRESH' in sex_params.keys():
-            if sex_params['DETECT_THRESH'] < 1.0:
-                sex_params['DETECT_THRESH'] = 1.0
-                self.helper.print('[WARNING] DETECT_THRESH is less than 1.0. It is set to 1.0.', verbose)
-        else:
-            sex_params['DETECT_THRESH'] = detection_sigma
-            
-        # Residual-sky statistics of the background-subtracted frame (sigma-clipped, subsampled; ~0.3 s).
-        # On a photon-skewed (low-count) sky mode < median < mean even for a perfect bkgmap, so any
-        # mode-type estimator applied afterwards (SExtractor LOCAL/AUTO) under-subtracts by (mean - mode).
-        if target_bkg is not None and not isinstance(target_bkg, (float, int)):
-            sky_stats = self._sky_residual_stats(target_img_sub.data,
-                                                 mask=target_mask.data if target_mask is not None else None)
-            self.helper.print("[BKG] residual after bkgmap (ADU/pix): mean=%+.3f median=%+.3f SEx-mode=%+.3f sigma=%.2f"
-                              % (sky_stats['mean'], sky_stats['median'], sky_stats['mode'], sky_stats['std']), verbose)
-
-        # LOCAL (annulus_width_arcsec) is rejected at the top; GLOBAL also overrides a user BACKPHOTO_TYPE
-        sex_params['BACKPHOTO_TYPE'] = 'GLOBAL'
-            
-        for key, value in sex_params.items():
-            all_sexconfig[key] = value
-        
-        # Second Sextractor run with the estimated parameters
-        result, catalog, global_bkgval, global_bkgrms = self.helper.run_sextractor(
-            target_path = img_path,
-            sex_configfile = sexconfig_path,
-            sex_params = sex_params.copy(),
-            target_mask = mask_path,
-            target_weight = bkgrms_path,
-            weight_type = 'MAP_RMS',
-            target_outpath = cat_path,
-            return_result = True,
-            verbose = verbose
-        ) 
-        
-        if not result:
-            raise RuntimeError('Source extractor is failed.')
-        
-        # Modification of the catalog
-        catalog['X_IMAGE'] = catalog['X_IMAGE'] -1 # 0-based index
-        catalog['Y_IMAGE'] = catalog['Y_IMAGE'] -1 # 0-based index
-        catalog['SKYSIG'] = global_bkgrms
-        catalog['SKYVAL'] = global_bkgval
-        catalog['DETECT_THRESH'] = detection_sigma
-
-        # Kron aperture area
-        a = catalog['KRON_RADIUS'] * catalog['A_IMAGE']
-        b = catalog['KRON_RADIUS'] * catalog['B_IMAGE']
-        catalog['NPIX_AUTO'] = np.pi * a * b
-
-        # Circular aperture areas
-
-        pixelscale = np.mean(target_img.pixelscale)
-        for i, ap_size_arcsec in enumerate(all_apertures):
-            radius_pixel = ap_size_arcsec / pixelscale / 2
-            area_pixel = np.pi * (radius_pixel)**2
-            npix_colname = 'NPIX_APER' if i == 0 else f'NPIX_APER_{i}'
-            catalog[npix_colname] = np.full(len(catalog), area_pixel)
-            pixsize_colname = 'PIXSIZE_APER' if i == 0 else f'PIXSIZE_APER_{i}'
-            catalog[pixsize_colname] = np.full(len(catalog), ap_size_arcsec / pixelscale)
-
-        target_catalog = Catalog(path = cat_path, catalog_type = 'all', load = False, target_img = target_img) 
-        target_catalog.data = catalog
-        
-        if save:
-            target_catalog.write(verbose = verbose)
-        else:
-            target_catalog.remove(verbose = verbose)
-        
-        if visualize:
-            save_path = None
-            if save_fig:
-                save_path = str(target_catalog.path) + '.png'
-            self._visualize_objects(target_img=target_img_sub, 
-                                    objects=target_catalog.data, 
-                                    radius_arcsec = 5,
-                                    annulus_inner_radius_arcsec = None,
-                                    annulus_outer_radius_arcsec = None,
-                                    size=1000, 
-                                    plot_entire_image = False,
-                                    save_path = save_path,
-                                    show = visualize)
-            
-        for remove_trigger, remove_object in zip(
-            [remove_subbkg, remove_bkgrms, remove_mask],
-            [target_img_sub, target_bkgrms, target_mask]):
-            if remove_trigger:
-                remove_object.remove(verbose = verbose)
-        return target_catalog
+            for remove_trigger, remove_object in zip(
+                [remove_subbkg, remove_bkgrms, remove_mask],
+                [target_img_sub, target_bkgrms, target_mask]):
+                if remove_trigger:
+                    remove_object.remove(verbose = verbose)
+            return target_catalog
+        finally:
+            if subbkg_tmpdir is not None:
+                shutil.rmtree(subbkg_tmpdir, ignore_errors=True)
     
     def photutils_photometry(self,
                              # Input parameters
@@ -761,7 +799,6 @@ class AperturePhotometry:
                              "with annulus_width_arcsec set annulus_errors=False")
 
         # Step 1: Background subtraction
-        data = self.helper.to_native(target_img.data)
         if target_bkg is not None:
             target_img_sub = self.background.subtract_background(
                 target_img=target_img,
@@ -772,6 +809,8 @@ class AperturePhotometry:
                 save_fig = save_fig,
             )
             data = self.helper.to_native(target_img_sub.data)
+        else:
+            data = self.helper.to_native(target_img.data)
             
         # If target_bkgrms is not given, calculate it from the target image
         if target_bkgrms is None:
@@ -787,7 +826,6 @@ class AperturePhotometry:
         # Step 2: Prepare data
         mask = self.helper.to_native(target_mask.data) if target_mask is not None else None
         bkgrms = self.helper.to_native(target_bkgrms.data)
-        error = calc_total_error(data=data, bkg_error=bkgrms, effective_gain=target_img.egain)
 
         # Step 3: Pixel scale (arcsec/pix)
         pixelscale = np.mean(target_img.pixelscale)
@@ -842,6 +880,26 @@ class AperturePhotometry:
             positions = np.transpose((x_pix, y_pix))
         else:
             raise ValueError("unit must be either 'pixel' or 'coord'")
+
+        # Per-pixel total error. calc_total_error works pixel by pixel and aperture_photometry reads the error only in
+        # each aperture's box, so take it in the box around all apertures (zeros outside, never read); the whole image
+        # when a position is not finite or the box is empty.
+        ny, nx = data.shape
+        box = None
+        if len(positions) and np.all(np.isfinite(positions)) and np.shape(bkgrms) == data.shape:
+            rmax = float(np.max(all_apertures_pixel)) / 2
+            x0 = max(int(np.floor(np.min(positions[:, 0]) - rmax)) - 2, 0)
+            x1 = min(int(np.ceil(np.max(positions[:, 0]) + rmax)) + 3, nx)
+            y0 = max(int(np.floor(np.min(positions[:, 1]) - rmax)) - 2, 0)
+            y1 = min(int(np.ceil(np.max(positions[:, 1]) + rmax)) + 3, ny)
+            if x0 < x1 and y0 < y1:
+                box = (slice(y0, y1), slice(x0, x1))
+        if box is None:
+            error = calc_total_error(data=data, bkg_error=bkgrms, effective_gain=target_img.egain)
+        else:
+            error_box = calc_total_error(data=data[box], bkg_error=bkgrms[box], effective_gain=target_img.egain)
+            error = np.zeros(data.shape, dtype=error_box.dtype)
+            error[box] = error_box
 
         # Step 6: Photometry
         results = Table()

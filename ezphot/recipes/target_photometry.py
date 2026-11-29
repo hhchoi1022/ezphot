@@ -34,7 +34,7 @@ from ezphot.dataobjects import Catalog, CatalogSet, LightCurve
 from ezphot.recipes import defaults as D
 from ezphot.recipes._common import NothingToDo
 
-DERIVED_PREFIXES = ('align_', 'com_', 'coadd_', 'scale_', 'conv_', 'sub_', 'inv_', 'subbkg_')
+DERIVED_PREFIXES = ('align_', 'com_', 'coadd_', 'scale_', 'conv_', 'sub_', 'inv_', 'subbkg_', 'sci_', 'ref_')
 SATDIST_WARN = 1.2
 FORCED_SUFFIXES = ('.circ.cat', '.psf.cat')   # forced aperture / PSF catalogs, not single-image catalogs
 

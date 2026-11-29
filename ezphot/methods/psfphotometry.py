@@ -1464,7 +1464,8 @@ class PSFPhotometry:
         (3-sigma clipping, 5 iterations; ZP_PSF = median, ZPERR_PSF = std of the kept stars). It adds MAGSKY_PSF,
         ZP_PSF, ZPERR_PSF and, from UL3_PSF/UL5_PSF, UL3SKY_PSF/UL5SKY_PSF to every row. The image header and FITS
         are not changed (update_header=False, save_image=False) and no reference catalog is written
-        (save_refcat=False).
+        (save_refcat=False). Fewer than min_number_of_sources reference stars raise InsufficientReferenceStarsError
+        (photometric_calibration strict=True, its default; pass strict=False in kwargs to go on with them).
 
         Parameters
         ----------
@@ -1488,7 +1489,8 @@ class PSFPhotometry:
         target_catalog : Catalog
             The catalog with the ZP columns.
         zp : float
-            ZP_PSF (NaN when none could be computed).
+            ZP_PSF (NaN when the catalog has no ZP_PSF value; too few reference stars raise instead, unless
+            strict=False is passed).
         zperr : float
             ZPERR_PSF.
         n_ref : int

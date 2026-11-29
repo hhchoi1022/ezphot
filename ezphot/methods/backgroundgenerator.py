@@ -1,9 +1,14 @@
 
 #%%
+import copy
+import hashlib
 import inspect
+import os
+from concurrent.futures import ThreadPoolExecutor
 from typing import Union, Optional
 from pathlib import Path
-from astropy.stats import sigma_clipped_stats
+from astropy.stats import SigmaClippedStats
+from astropy.stats.nanfunctions import nanmean as astropy_nanmean
 from typing import Optional
 
 import numpy as np
@@ -13,6 +18,23 @@ from astropy.stats import SigmaClip
 
 from ezphot.imageobjects import Mask, Background, ScienceImage, ReferenceImage
 from ezphot.helper import Helper
+
+# Last estimate_with_photutils result (key, Background2D, global offset, map before the offset, background_rms
+# prefetch), reused once by an identical call
+_PHOTUTILS_BKG_CACHE = None
+# Background2D.background_rms started in a thread by estimate_with_photutils: (pid, Background2D handed out, Future)
+_PHOTUTILS_RMS_PREFETCH = None
+# (pid, one-thread executor) for that zoom (scipy releases the GIL); a forked child makes its own
+_BKGRMS_POOL = None
+
+def _array_digest(array):
+    return hashlib.sha1(np.ascontiguousarray(array)).hexdigest()
+
+def _bkgrms_pool():
+    global _BKGRMS_POOL
+    if _BKGRMS_POOL is None or _BKGRMS_POOL[0] != os.getpid():
+        _BKGRMS_POOL = (os.getpid(), ThreadPoolExecutor(max_workers=1, thread_name_prefix='ezphot-bkgrms'))
+    return _BKGRMS_POOL[1]
 
 #%%
 class BackgroundGenerator:
@@ -296,26 +318,61 @@ class BackgroundGenerator:
         bkgestimator = bkg_estimator_dict[bkg_estimator.lower()]
 
         self.helper.print('Estimating 2D background...', verbose)
-        bkg = Background2D(image_data, 
-                           box_size = (box_size, box_size), 
-                           mask=mask_to_use,
-                           filter_size=(filter_size, filter_size),
-                           sigma_clip=SigmaClip(sigma=sigma, maxiters = 10),
-                           bkg_estimator=bkgestimator)
-        if is_2D_bkg:
+        # Background2D, its map and the global offset are pure functions of (pixels, mask, settings). When the previous
+        # call had exactly these (calculate_bkg then calculate_bkgrms on one image), reuse them once; everything
+        # below (map, header, save, figure) runs as before. The entry is popped here and stores a deep copy.
+        global _PHOTUTILS_BKG_CACHE, _PHOTUTILS_RMS_PREFETCH
+        cache_key = (image_data.shape, _array_digest(image_data), _array_digest(mask_to_use),
+                     repr((box_size, filter_size, bkg_estimator.lower(), sigma, is_2D_bkg, correct_global_offset)))
+        cached, _PHOTUTILS_BKG_CACHE = _PHOTUTILS_BKG_CACHE, None
+        is_cached = cached is not None and cached[0] == cache_key
+        prefetch = None   # (pid, Future of bkg.background_rms)
+        if is_cached:
+            bkg = cached[1]
+            prefetch = cached[4]
+        else:
+            bkg = Background2D(image_data,
+                               box_size = (box_size, box_size),
+                               mask=mask_to_use,
+                               filter_size=(filter_size, filter_size),
+                               sigma_clip=SigmaClip(sigma=sigma, maxiters = 10),
+                               bkg_estimator=bkgestimator)
+            if is_2D_bkg:
+                # background_rms (the zoom calculate_bkgrms / calculate_errormap_from_image takes, via _background_rms)
+                # in a thread, overlapping the background zoom and global offset below. Both lazy meshes are built
+                # here first, so afterwards the two threads only read the object.
+                _ = (bkg.background_mesh, bkg.background_rms_mesh)
+                try:
+                    prefetch = (os.getpid(), _bkgrms_pool().submit(getattr, bkg, 'background_rms'))
+                except Exception:
+                    prefetch = None   # no thread (e.g. interpreter shutting down): background_rms computed when asked
+        _PHOTUTILS_RMS_PREFETCH = None if prefetch is None else (prefetch[0], bkg, prefetch[1])
+        if is_cached:
+            bkg_map = cached[3]   # the map below before the offset (Background2D.background re-interpolates per access)
+        elif is_2D_bkg:
             bkg_map = bkg.background.astype(np.float32)
         else:
             bkg_val = np.mean(bkg.background)
             bkg_map = np.full_like(image_data, bkg_val, dtype=image_data.dtype)
+        bkg_map_raw = None if is_cached else bkg_map.copy()
 
+        global_offset = None
         if correct_global_offset:
-            global_offset, global_offset_std = self._estimate_global_offset(image_data - bkg_map,
-                                                                            mask = mask_to_use,
-                                                                            sigma_clip = True,
-                                                                            sigma = sigma,
-                                                                            maxiters = 5,
-                                                                            use = "mean")
+            if is_cached:
+                global_offset = cached[2]
+            else:
+                global_offset, global_offset_std = self._estimate_global_offset(image_data - bkg_map,
+                                                                                mask = mask_to_use,
+                                                                                sigma_clip = True,
+                                                                                sigma = sigma,
+                                                                                maxiters = 5,
+                                                                                use = "mean")
             bkg_map += global_offset
+        if not is_cached:
+            try:
+                _PHOTUTILS_BKG_CACHE = (cache_key, copy.deepcopy(bkg), global_offset, bkg_map_raw, prefetch)
+            except Exception:
+                _PHOTUTILS_BKG_CACHE = None   # copy failed: no reuse, this call's result is unaffected
 
         if target_ivpmask is not None:
             bkg_map[target_ivpmask.data.astype(bool)] = np.nan
@@ -358,7 +415,19 @@ class BackgroundGenerator:
         
         return target_bkg, bkg
 
-    def subtract_background(self, 
+    def _background_rms(self, bkg):
+        """bkg.background_rms: the zoom estimate_with_photutils started in a thread when it handed out this object
+        (same process; used once), else computed here."""
+        global _PHOTUTILS_RMS_PREFETCH
+        prefetch, _PHOTUTILS_RMS_PREFETCH = _PHOTUTILS_RMS_PREFETCH, None
+        if prefetch is not None and prefetch[0] == os.getpid() and prefetch[1] is bkg:
+            try:
+                return prefetch[2].result()
+            except Exception:
+                return bkg.background_rms   # the thread failed: compute it here (raises here if it fails again)
+        return bkg.background_rms
+
+    def subtract_background(self,
                             target_img: Union[ScienceImage, ReferenceImage],
                             target_bkg: Background,
                             
@@ -518,7 +587,7 @@ class BackgroundGenerator:
         Parameters
         ----------
         sigma_clip : bool
-            If True, use sigma-clipped statistics.
+            If True, use sigma-clipped statistics (the returned std is then NaN).
             If False, use simple mean/median (fast).
         use : str
             'mean' or 'median'
@@ -538,10 +607,16 @@ class BackgroundGenerator:
 
         # --- compute offset ---
         if sigma_clip:
-            mean, med, std = sigma_clipped_stats(
-                sky, sigma=sigma, maxiters=maxiters
-            )
-            offset = med if use == "median" else mean
+            # sigma_clipped_stats would also take the other centre and the std; std is NaN here (no caller uses it)
+            if use == "median" or sky.size == 0:
+                stats = SigmaClippedStats(sky, sigma=sigma, maxiters=maxiters)
+                offset = stats.median() if use == "median" else stats.mean()
+            else:
+                # the same clip (median/std centre and width, sigma, maxiters) through astropy's C path (axis given,
+                # ~2x faster) and the same nanmean that SigmaClippedStats.mean() takes
+                clipped = SigmaClip(sigma=sigma, maxiters=maxiters)(sky[None, :], axis=1, masked=False)
+                offset = astropy_nanmean(clipped[0])
+            std = np.nan
         else:
             offset = np.median(sky) if use == "median" else np.mean(sky)
             std = np.std(sky)

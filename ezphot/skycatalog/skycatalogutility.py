@@ -1,16 +1,33 @@
 #%%
+import copy
+import os
 from pathlib import Path
 from typing import List, Tuple, Optional
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
-from astropy.io import ascii
 import astropy
 from shapely.geometry import box
 
 from ezphot.skycatalog import SkyCatalog
+from ezphot.skycatalog.skycatalog import _read_summary
 from ezphot.helper import Helper
+
+# Last get_catalogs result loaded from the archive: (arguments, files read, their stamps, private SkyCatalog copies)
+_GET_CATALOGS_CACHE = None
+
+def _file_stamps(paths):
+    """(path, inode, size, mtime_ns) per file, or None if one cannot be stat'ed."""
+    try:
+        return tuple((str(p),) + tuple(getattr(os.stat(p), k) for k in ('st_ino', 'st_size', 'st_mtime_ns')) for p in paths)
+    except OSError:
+        return None
+
+def _copy_skycatalog(catalog):
+    new = copy.copy(catalog)
+    new.data = None if catalog.data is None else catalog.data.copy()
+    return new
 
 #%%
 
@@ -78,9 +95,32 @@ class SkyCatalogUtility:
             return box(ra_center - ra_offset, dec_center - dec_offset,
                        ra_center + ra_offset, dec_center + dec_offset)
 
+        # photometric_calibration asks twice per image (two passes) with the same arguments: reuse the last
+        # archive result while the summary and catalog files are unchanged (inode, size, mtime). Copies are
+        # handed out; catalogs queried because nothing was archived are never kept.
+        global _GET_CATALOGS_CACHE
+        cache_key = (type(self), str(self.catalog_archive_path), str(self.helper.config['CATALOG_DIR']), ra, dec, objname,
+                     fov_ra, fov_dec, catalog_type, catalog_version)
+        cached = _GET_CATALOGS_CACHE
+        if cached is not None and cached[0] == cache_key:
+            stamps = _file_stamps(cached[1])
+            if stamps is not None and stamps == cached[2]:
+                return [_copy_skycatalog(c) for c in cached[3]]
+        summary_stamp = _file_stamps([self.catalog_archive_path])
+
+        def remember(catalogs):
+            global _GET_CATALOGS_CACHE
+            if len(catalogs) == 0 or any(c.data is None or not getattr(c, 'filepath', None) for c in catalogs):
+                return
+            paths = [self.catalog_archive_path] + sorted({str(p) for c in catalogs for p in (c.summary_path, c.filepath)})
+            stamps = _file_stamps(paths)
+            if summary_stamp is None or stamps is None or stamps[0] != summary_stamp[0]:
+                return   # summary changed while reading
+            _GET_CATALOGS_CACHE = (cache_key, paths, stamps, [_copy_skycatalog(c) for c in catalogs])
+
         # Load catalog summary
         catalog_path = self.catalog_archive_path
-        summary = ascii.read(catalog_path, format='fixed_width')
+        summary = _read_summary(catalog_path)
         summary = summary[(summary['catalog_type'] == catalog_type) & (summary['catalog_version'] == catalog_version)]
         
         # Fast angular pre-filter
@@ -89,6 +129,7 @@ class SkyCatalogUtility:
             summary_objname = summary[summary['objname'] == objname]
             if len(summary_objname) > 0:
                 catalogs = [self._load_catalog_worker(row) for row in summary_objname]
+                remember(catalogs)
                 return catalogs
             else:
                 self.helper.print(f"No catalogs found for {objname}", verbose)
@@ -157,6 +198,7 @@ class SkyCatalogUtility:
         else:
             raise RuntimeError('Objname or Coordinate(Ra and dec) must be provided')
                 
+        remember(catalogs)
         if query_when_not_archived:
             if len(catalogs) == 0:
                 skycatalog = SkyCatalog(objname = objname, ra = ra, dec = dec, fov_ra = fov_ra, fov_dec = fov_dec, catalog_type = catalog_type, overlapped_fraction = fraction_criteria, verbose = verbose)

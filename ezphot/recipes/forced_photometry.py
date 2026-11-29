@@ -172,6 +172,16 @@ def _background(target_img: ScienceImage):
     return (bkg, bkgrms) + sources
 
 
+def _native_data(*imgs):
+    """Byte-swap the (big-endian FITS) data of these images, background or error maps to native order once, in memory
+    (files untouched), so that build_epsf, psf_photometry and the noise ratio do not each swap a copy
+    (helper.to_native returns native arrays as they are; none of them writes into the array)."""
+    for img in imgs:
+        data = None if img is None else img.data
+        if isinstance(data, np.ndarray) and data.dtype.byteorder not in ('=', '|'):
+            img.data = data.astype(data.dtype.newbyteorder('='))
+
+
 def _host(target_img: ScienceImage):
     """(host image or None, host_source) for the host Poisson term of a difference image sub_<name>: conv_<name> in its
     folder (hotpants output) when it is the convolved reference (header CONVOL00 TEMPLATE). Opened read-only."""
@@ -384,6 +394,7 @@ def forced_image(target_img: ScienceImage,
                 for v in values:
                     v['psf_image'] = psf_image
                 psf_bkg, psf_bkgrms, _, _ = _background(psf_img)   # as for other images: sidecars, else in memory
+            _native_data(psf_img, psf_bkg, psf_bkgrms)
             row['step'] = 'psf_refcat'
             if is_sub:   # the science image's ZP stars next to sci_<name> (dia copies them), also for conv_ (same grid)
                 psf_refcat = Catalog(target_img.path.with_name('sci_' + target_img.path.name[len('sub_'):] + '.refcat'),
@@ -440,6 +451,7 @@ def forced_image(target_img: ScienceImage,
                     sub_img = ScienceImage(path=target_img.path, telinfo=target_img.telinfo, load=True)
                     sub_img.header['SEEING'] = seeing
                     sub_img.savedir = target_img.savedir
+                _native_data(sub_img, host_img)
                 sub_kwargs = dict(psf_cfg, recenter=False)
                 if sub_kwargs.get('annulus_radii_arcsec') is None:
                     sub_kwargs['annulus_radii_arcsec'] = _sub_annulus_arcsec(target_img, phot)
