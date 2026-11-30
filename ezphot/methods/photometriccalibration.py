@@ -16,7 +16,7 @@ import matplotlib.colors as mcolors
 
 from ezphot.helper import Helper
 from ezphot.error import InsufficientReferenceStarsError
-from ezphot.imageobjects import ScienceImage, ReferenceImage, CalibrationImage
+from ezphot.imageobjects import ScienceImage, ReferenceImage, CalibrationImage, Background, Mask
 from ezphot.dataobjects import Catalog
 from ezphot.skycatalog import SkyCatalogUtility
 from ezphot.utils import *
@@ -271,7 +271,13 @@ class PhotometricCalibration:
                                 # 2-D ZP map (catalog columns only)
                                 zp_map: str = 'plane+r2+r4',
                                 zp_map_min_stars: int = 30,
-                                strict: bool = True):
+                                strict: bool = True,
+
+                                # Depth (UL3SKY/UL5SKY) from the measured noise of empty apertures
+                                target_bkg: Union[Background, float, int] = None,
+                                target_srcmask: Mask = None,
+                                target_ivpmask: Mask = None,
+                                n_empty_apertures: int = 3000):
 
         """
         Perform photometric calibration of astronomical images.
@@ -376,6 +382,29 @@ class PhotometricCalibration:
             failing round raises mag_upper by 0.5 and lowers classstar_lower by 0.1) raise
             ezphot.error.InsufficientReferenceStarsError (a ValueError) before the header, figures or files are
             touched. False: go on with the stars found, as earlier versions did (a ZP from very few stars, ZPERR 0 for one).
+        target_bkg : Background or float, optional
+            Background of target_img for the empty-aperture noise (n_empty_apertures). None: the image's .bkgmap
+            sidecar (savepath) when it exists.
+        target_srcmask, target_ivpmask : Mask, optional
+            Source and invalid-pixel masks kept out of the empty apertures. None: the image's .srcmask / .invalidmask
+            sidecars when they exist (no invalid mask: only non-finite and |value| < 1e-20 pixels are left out).
+        n_empty_apertures : int or None, optional
+            3000 (default): for a catalog with a SKYSIG column (sex_photometry), UL3SKY_<k> / UL5SKY_<k> use the
+            measured background noise of up to this many random empty apertures of target_img - background instead
+            of SKYSIG x sqrt(mean NPIX_<k>) alone (SKYSIG underestimates the noise of an aperture sum: non-Gaussian
+            sky, correlated pixels, resampled stacks). Empty apertures: AperturePhotometry._empty_aperture_ratios
+            (fixed seed: the same positions for images of the same shape; the largest aperture inside the image and
+            without a source-mask, invalid-mask, non-finite or |value| < 1e-20 pixel; 4-sigma-clipped std of
+            sum / (SKYSIG x sqrt(area)), no local background). ratio_<k> = that std per circular aperture
+            (NPIX_APER*); other columns with an NPIX_<k> (NPIX_AUTO: mean Kron area) get the ratio interpolated
+            linearly in area between the circular apertures (clamped at the ends). UL<n>SKY_<k> =
+            ZP_<k> - 2.5 log10(n x SKYSIG x sqrt(mean NPIX_<k>) x ratio_<k>). Catalog and reference catalog:
+            NOISE_RATIO_<k> (NaN: not measured); header (update_kwargs, HIERARCH): NOISE_RATIO_<k> (1 when not
+            measured) and NOISE_RATIO_OK (False when a column was not measured). Not measured (ratio 1, one [WARNING]
+            line, photcal goes on): no background or no source mask, fewer than max(n // 4, 10) empty apertures, or
+            an error in the measurement. SKYSIG, ZP_*, MAG*_* and MAGERR_* are unchanged. None or 0: off (UL from
+            SKYSIG alone, no NOISE_RATIO_* columns or keys). Catalogs without SKYSIG (forced photometry .circ.cat,
+            PSF) are not affected: their UL3/UL5 columns carry their own noise model.
 
         Returns
         -------
@@ -662,6 +691,16 @@ class PhotometricCalibration:
             col for col in matched_obj.colnames
             if col.startswith('MAG_') and not np.all(matched_obj[col] == 0)
         ]
+
+        # Measured / predicted (SKYSIG) noise of empty apertures per magnitude column, for UL3SKY/UL5SKY below
+        noise_ratios = dict()
+        if skysig is not None and n_empty_apertures:
+            noise_ratios = self._empty_aperture_noise_ratios(target_img, target_catalog.data, mag_key_all, skysig,
+                                                             int(n_empty_apertures), target_bkg, target_srcmask,
+                                                             target_ivpmask)
+            if noise_ratios:
+                update_kwargs['NOISE_RATIO_OK'] = (bool(np.all(np.isfinite(list(noise_ratios.values())))),
+                                                   "all NOISE_RATIO_* measured")
         
         def linear(x, a, b):
             return a * x + b
@@ -703,6 +742,16 @@ class PhotometricCalibration:
                 if skysig is not None:
                     npix_aperture = np.mean(target_catalog_data[npix_key])
                     bkg_noise = skysig * np.sqrt(npix_aperture)
+                    if mag_key in noise_ratios:   # n_empty_apertures: measured noise; NaN (not measured) -> 1
+                        ratio = noise_ratios[mag_key]
+                        ratio_key = mag_key.replace('MAG_', 'NOISE_RATIO_')
+                        target_catalog_data[ratio_key] = ratio
+                        matched_obj[ratio_key] = ratio
+                        if np.isfinite(ratio):
+                            bkg_noise = bkg_noise * ratio
+                            update_kwargs[ratio_key] = (ratio, "empty-aperture/SKYSIG noise")
+                        else:
+                            update_kwargs[ratio_key] = (1.0, "not measured: ratio 1")
                     ul3 = zp_median - 2.5 * np.log10(3 * bkg_noise)
                     ul5 = zp_median - 2.5 * np.log10(5 * bkg_noise)
                     target_catalog_data[ul3_key] = ul3
@@ -1190,6 +1239,56 @@ class PhotometricCalibration:
         if save_refcat:
             filtered_catalog.write(verbose = verbose)
         return target_img, target_catalog, filtered_catalog, update_kwargs
+    
+    def _empty_aperture_noise_ratios(self, target_img, catalog_data, mag_keys, skysig, n_empty_apertures,
+                                     target_bkg = None, target_srcmask = None, target_ivpmask = None) -> dict:
+        """{MAG_<k>: measured / (skysig x sqrt(NPIX_<k>)) background noise} for the magnitude columns with an
+        NPIX_<k> column (photometric_calibration n_empty_apertures). Circular apertures (NPIX_APER*, radius
+        sqrt(NPIX / pi)): AperturePhotometry._empty_aperture_ratios on target_img - background with the source and
+        invalid masks; the other columns (NPIX_AUTO, ...): linear interpolation in mean area between the measured
+        circular ones (clamped at the ends). Background and masks: the arguments, else the image's sidecars. NaN for
+        all with one [WARNING] line when there is no background or source mask, the measurement fails or too few
+        empty apertures are found (per aperture)."""
+        from ezphot.methods.aperturephotometry import AperturePhotometry
+        areas = {k: float(np.mean(catalog_data[k.replace('MAG_', 'NPIX_')])) for k in mag_keys
+                 if k.replace('MAG_', 'NPIX_') in catalog_data.colnames}
+        ratios = {k: np.nan for k in areas}
+        circular = [k for k in areas if k.startswith('MAG_APER')]
+        if not circular:
+            return ratios
+        name = target_img.path.name
+        try:
+            bkg = target_bkg if target_bkg is not None else getattr(target_img, 'bkgmap', None)
+            srcmask = target_srcmask if target_srcmask is not None else getattr(target_img, 'sourcemask', None)
+            ivpmask = target_ivpmask if target_ivpmask is not None else getattr(target_img, 'invalidmask', None)
+            if bkg is None or srcmask is None:
+                print(f"[WARNING] {name}: no {'background' if bkg is None else 'source mask'} for the empty-aperture "
+                      "noise: UL3SKY/UL5SKY from SKYSIG alone (NOISE_RATIO not measured)")
+                return ratios
+            bkg_data = bkg if isinstance(bkg, (float, int)) else self.helper.to_native(bkg.data)
+            data = self.helper.to_native(target_img.data) - bkg_data
+            mask = np.asarray(srcmask.data).astype(bool)
+            if ivpmask is not None:
+                mask |= np.asarray(ivpmask.data).astype(bool)
+            radii = np.sqrt(np.array([areas[k] for k in circular]) / np.pi)
+            measured = AperturePhotometry._empty_aperture_ratios(data, float(skysig), mask, radii, None,
+                                                                 n_empty_apertures)
+        except Exception as e:
+            print(f"[WARNING] {name}: empty-aperture noise failed ({type(e).__name__}: {e}): "
+                  "UL3SKY/UL5SKY from SKYSIG alone (NOISE_RATIO not measured)")
+            return ratios
+        if not np.all(np.isfinite(measured)):
+            print(f"[WARNING] {name}: too few empty apertures (< {max(n_empty_apertures // 4, 10)}): "
+                  "UL3SKY/UL5SKY from SKYSIG alone for the apertures with NOISE_RATIO not measured")
+        ratios.update({k: float(r) for k, r in zip(circular, measured)})
+        finite = np.isfinite(measured)
+        if finite.any():
+            circular_areas = np.array([areas[k] for k in circular])[finite]
+            order = np.argsort(circular_areas)
+            for k in areas:
+                if k not in circular:
+                    ratios[k] = float(np.interp(areas[k], circular_areas[order], measured[finite][order]))
+        return ratios
     
     def apply_zp(self,
                 target_img: Union[ScienceImage, ReferenceImage],

@@ -72,11 +72,16 @@ table with X_WORLD/Y_WORLD and the per-aperture MAGSKY/MAGERR/ZP/ZPERR/UL5SKY_AP
 'reference_stars' also <img>.fits.circ.refcat. A second run on the same image overwrites them (a 'header' run leaves
 an older .circ.refcat as it is). No figures. The input FITS is not rewritten.
 One summary row per image x target (target = index in ra/dec): success/step/error (the same for all targets of an
-image), n_ref (reference stars of 'reference_stars'), bkg_source, bkgrms_source, catalog and the target's
-MAGSKY/MAGERR/ZP/ZPERR/UL5SKY in the 10" aperture (*_APER_3), then noise_ratio (r of the 10" aperture) and
-host_source (difference images, else empty). An image without a finite ZP_APER_3 fails (header: step
+image but those not on it, below), n_ref (reference stars of 'reference_stars'), bkg_source, bkgrms_source, catalog
+and the target's MAGSKY/MAGERR/ZP/ZPERR/UL5SKY in the 10" aperture (*_APER_3), then noise_ratio (r of the 10"
+aperture) and host_source (difference images, else empty). An image without a finite ZP_APER_3 fails (header: step
 apply_zp, no ZP_APER_3 in the header; reference_stars: step photometric_calibration, also when n_ref is 0); an image
 that cannot be opened fails at step load; an empty UL5SKY_APER_3 means no depth was available.
+A target not on an image (its position, by the image WCS, not finite, or its largest aperture without overlap with the
+pixel grid, where photutils gives NaN sums) is not measured there: its row fails at step position (error 'ValueError:
+target not on the image: <why>', value columns empty) and the .circ.cat/.psf.cat hold only the measured targets; the
+other targets are measured as if given alone. An image with no target on it fails all rows at step position. A target
+on the edge (any overlap) is measured as before.
 While it runs, <out>.progress.json next to the summary counts the finished images (read by recipes.status).
 
 Python:
@@ -235,6 +240,34 @@ def _neighbors(img: ScienceImage, extended_seeing: float):
                 neighbor_extended=fwhm[keep] > extended_seeing * seeing_pixel), 'cat'
 
 
+def _aperture_diameters_arcsec(target_img: ScienceImage, phot: dict) -> list:
+    """Aperture diameters (arcsec) of photometry_forced_circular with the settings phot (its defaults when missing):
+    aperture_diameter_arcsec, then header SEEING x aperture_diameter_seeing (none without SEEING)."""
+    seeing = target_img.seeing
+    apertures = list(np.atleast_1d(phot.get('aperture_diameter_arcsec', [3, 5, 7, 10, 15])))   # its defaults
+    ratios = phot.get('aperture_diameter_seeing', [2.5, 3.5])
+    if ratios is not None and seeing is not None:
+        apertures += [seeing * k for k in np.atleast_1d(ratios)]
+    return apertures
+
+
+def _on_image(target_img: ScienceImage, ra, dec, phot: dict):
+    """(bool array, reasons) per target: measured on target_img when its position (the WCS transform of
+    circular_photometry, 0-based) is finite and the largest aperture of phot overlaps the pixel grid (photutils gives
+    NaN sums for an aperture without overlap: the same bounding-box rule). Reason None, else why not; a target on the
+    edge is measured."""
+    x, y = skycoord_to_pixel(SkyCoord(ra=ra, dec=dec, unit='deg'), target_img.wcs, origin=0)
+    x, y = np.atleast_1d(np.asarray(x, dtype=float)), np.atleast_1d(np.asarray(y, dtype=float))
+    ny, nx = np.shape(target_img.data)
+    r = max(_aperture_diameters_arcsec(target_img, phot)) / float(np.mean(target_img.pixelscale)) / 2
+    finite = np.isfinite(x) & np.isfinite(y)
+    on = finite & (x > -r - 0.5) & (x < nx - 0.5 + r) & (y > -r - 0.5) & (y < ny - 0.5 + r)
+    reasons = [None if o else 'position not finite in the image WCS' if not f else
+               f'largest aperture outside the image (x={xi:.1f}, y={yi:.1f} px, image {nx} x {ny})'
+               for o, f, xi, yi in zip(on, finite, x, y)]
+    return on, reasons
+
+
 def _sub_annulus_arcsec(target_img: ScienceImage, phot: dict):
     """(inner, outer) radius (arcsec) of the local annulus of the aperture photometry of a difference image with the
     settings phot (forced_photometry + forced_photometry_sub): the rule of AperturePhotometry.circular_photometry
@@ -244,10 +277,7 @@ def _sub_annulus_arcsec(target_img: ScienceImage, phot: dict):
     if width is None:
         return None
     seeing = target_img.seeing
-    apertures = list(np.atleast_1d(phot.get('aperture_diameter_arcsec', [3, 5, 7, 10, 15])))   # its defaults
-    ratios = phot.get('aperture_diameter_seeing', [2.5, 3.5])
-    if ratios is not None and seeing is not None:
-        apertures += [seeing * k for k in np.atleast_1d(ratios)]
+    apertures = _aperture_diameters_arcsec(target_img, phot)
     inner = max(apertures) * 1.5 if seeing is None else max(apertures) + seeing * 1.5
     return inner / 2, (inner + width) / 2
 
@@ -313,6 +343,7 @@ def forced_image(target_img: ScienceImage,
                  clear: bool = True) -> List[dict]:
     """Forced photometry at every (ra, dec) on one image, in one call; one summary row per target.
     Processing errors do not raise (rows with success=False); bad arguments (config section, calibrate, ra/dec) do.
+    Targets not on the image are not measured (rows at step position, _on_image); the catalogs hold the others.
     Sets target_img.savedir to the image's folder, where the .circ.cat (and with forced_photometry_psf the .psf.cat)
     is written."""
     cfg = _config(config)
@@ -324,7 +355,7 @@ def forced_image(target_img: ScienceImage,
     nb_cfg = {k: psf_cfg.pop(k) for k in PSF_NEIGHBOR_KEYS if k in psf_cfg}
     row = dict(dict.fromkeys(ROW_KEYS), path=str(target_img.path), calibrate=calibrate, success=False)
     values = _empty_values(ra, psf_on)
-    bkg = bkgrms = refcat = catalog = used = host_img = psf_catalog = None
+    bkg = bkgrms = refcat = catalog = used = host_img = psf_catalog = off_reasons = None
     psf_img = psf_bkg = psf_bkgrms = psf_refcat = psf_catalog_img = sub_img = sub_bkgrms = None   # PSF of sub_
     try:
         row['step'] = 'load'   # header values that do not parse (DATE-OBS, EXPTIME) fail this image only
@@ -344,21 +375,29 @@ def forced_image(target_img: ScienceImage,
             phot.update(sub, host_img=host_img)
             if phot.get('annulus_width_arcsec') is not None:
                 row['bkg_source'] = 'annulus'
-        x, y = ra, dec
+        # Targets not on the image (photutils rejects a non-finite position for all) are not measured: their rows
+        # fail at step position below; the others (ra_on, dec_on; values: measured) are measured as on their own.
+        row['step'] = 'position'
+        on, off_reasons = _on_image(target_img, ra, dec, phot)
+        if not on.any():
+            raise ValueError('no target on the image')
+        ra_on, dec_on = ra[on], dec[on]
+        measured = [v for v, o in zip(values, on) if o]
+        x, y = ra_on, dec_on
         if calibrate == 'reference_stars':
             row['step'] = 'refcat'
             refcat = Catalog(target_img.savepath.refcatalogpath, catalog_type='reference', load=False, target_img=target_img)
             if not refcat.is_exists:
                 raise FileNotFoundError(f"no reference-star catalog {refcat.path}")
-            x = np.concatenate([ra, np.asarray(refcat.data['X_WORLD'], dtype=float)])
-            y = np.concatenate([dec, np.asarray(refcat.data['Y_WORLD'], dtype=float)])
+            x = np.concatenate([ra_on, np.asarray(refcat.data['X_WORLD'], dtype=float)])
+            y = np.concatenate([dec_on, np.asarray(refcat.data['Y_WORLD'], dtype=float)])
         row['step'] = 'forced_photometry'
         catalog = target_img.photometry_forced_circular(
             x_arr=x, y_arr=y, unit='coord', target_bkg=bkg, target_bkgrms=bkgrms,
             **dict(phot, save=True))   # save=False would remove the .circ.cat
         row['catalog'] = str(catalog.path)
         ratio_key, host_key = f'NOISE_RATIO_{D.APER10_KEY}', f'HOST_FLUX_{D.APER10_KEY}'
-        for i, v in enumerate(values):   # the targets are the first len(ra) rows
+        for i, v in enumerate(measured):   # the measured targets are the first len(ra_on) rows
             if ratio_key in catalog.data.colnames:
                 v['noise_ratio'] = float(catalog.data[ratio_key][i])
             if host_key in catalog.data.colnames and not np.isfinite(float(catalog.data[host_key][i])):
@@ -374,13 +413,13 @@ def forced_image(target_img: ScienceImage,
             photcal['mag_lower'], photcal['mag_upper'] = D.MAG_RANGE.get(target_img.filter, D.MAG_RANGE_DEFAULT)
             _, catalog, used, _ = target_img.photometric_calibration(target_catalog=catalog, **photcal)
             row['n_ref'] = used.nsources
-        data = catalog.data   # the targets are its first len(ra) rows
+        data = catalog.data   # the measured targets are its first len(ra_on) rows
         zp_key = FORCED_KEYS[2]   # photcal writes a rough MAGSKY before selecting stars: judge on the ZP column
         if zp_key not in data.colnames or not np.isfinite(float(data[zp_key][0])) or row['n_ref'] == 0:
             why = ('missing or not finite in the image header' if calibrate == 'header'
                    else f"{row['n_ref']} reference stars")
             raise RuntimeError(f"no finite {zp_key}: {why}")
-        for i, v in enumerate(values):
+        for i, v in enumerate(measured):
             for k in FORCED_KEYS:
                 if k in data.colnames:
                     v[k] = float(data[k][i])
@@ -422,10 +461,10 @@ def forced_image(target_img: ScienceImage,
                 for v in values:
                     v['psf_neighbors'] = nb_source
             psf_catalog = psfphot.psf_photometry(
-                psf_img, np.concatenate([ra, np.asarray(psf_refcat.data['X_WORLD'], dtype=float)]),
-                np.concatenate([dec, np.asarray(psf_refcat.data['Y_WORLD'], dtype=float)]), psf=psf, psf_info=psf_info,
-                unit='coord', target_bkg=psf_bkg, target_bkgrms=psf_bkgrms, save=False, verbose=False, **psf_cfg,
-                **nb_kwargs)
+                psf_img, np.concatenate([ra_on, np.asarray(psf_refcat.data['X_WORLD'], dtype=float)]),
+                np.concatenate([dec_on, np.asarray(psf_refcat.data['Y_WORLD'], dtype=float)]), psf=psf,
+                psf_info=psf_info, unit='coord', target_bkg=psf_bkg, target_bkgrms=psf_bkgrms, save=False,
+                verbose=False, **psf_cfg, **nb_kwargs)
             row['step'] = 'psf_zp'
             # ZP_PSF: the reference_stars rules (photcal section, no region cut, defaults.MAG_RANGE) on MAG_PSF
             zp_kwargs = {k: v for k, v in cfg['photcal'].items() if k not in PSF_ZP_FIXED}
@@ -443,8 +482,8 @@ def forced_image(target_img: ScienceImage,
                 # background and annulus radii of the aperture photometry of sub_, noise ratio of empty positions,
                 # host Poisson of conv_ (CONVOL00 TEMPLATE, host_poisson).
                 row['step'] = 'psf_sub'
-                psf_catalog_img, sci = psf_catalog, psf_catalog.data[:len(ra)]
-                shift = [np.asarray(sci[k], dtype=float) if k in sci.colnames else np.full(len(ra), np.nan)
+                psf_catalog_img, sci = psf_catalog, psf_catalog.data[:len(ra_on)]
+                shift = [np.asarray(sci[k], dtype=float) if k in sci.colnames else np.full(len(ra_on), np.nan)
                          for k in ('DX_PSF', 'DY_PSF')]
                 sub_img = target_img
                 if seeing is not None:   # IMAGE: sub_ has the PSF of conv_; a separate object, target_img unchanged
@@ -471,7 +510,7 @@ def forced_image(target_img: ScienceImage,
                     if not np.isfinite(ratio):
                         print(f"[WARNING] too few empty PSF positions in {target_img.path.name}: "
                               "FLUXERR_PSF/UL5SKY_PSF not scaled (noise_ratio_psf empty)")
-                x_t, y_t = skycoord_to_pixel(SkyCoord(ra=ra, dec=dec, unit='deg'), target_img.wcs, origin=0)
+                x_t, y_t = skycoord_to_pixel(SkyCoord(ra=ra_on, dec=dec_on, unit='deg'), target_img.wcs, origin=0)
                 x_t, y_t = np.atleast_1d(np.asarray(x_t, dtype=float)), np.atleast_1d(np.asarray(y_t, dtype=float))
                 psf_catalog = psfphot.psf_photometry(
                     sub_img, x_t + np.nan_to_num(shift[0]), y_t + np.nan_to_num(shift[1]), psf=psf,
@@ -479,7 +518,7 @@ def forced_image(target_img: ScienceImage,
                     **dict(sub_kwargs, zp_psf=zp_psf, zperr_psf=zperr_psf, host_img=host_img,
                            noise_ratio=ratio if np.isfinite(ratio) else None))
                 data = psf_catalog.data   # as other .psf.cat: the requested positions, the applied offset, its bit 16
-                data['X_IMAGE'], data['Y_IMAGE'], data['X_WORLD'], data['Y_WORLD'] = x_t, y_t, ra, dec
+                data['X_IMAGE'], data['Y_IMAGE'], data['X_WORLD'], data['Y_WORLD'] = x_t, y_t, ra_on, dec_on
                 flags = [np.ma.filled(np.ma.asarray(t['FLAG_PSF']), 0).astype(int) for t in (data, sci)]
                 data['FLAG_PSF'] = flags[0] | (flags[1] & FLAG_RECENTER)
                 if 'DX_PSF' in sci.colnames:
@@ -492,7 +531,7 @@ def forced_image(target_img: ScienceImage,
                     v['noise_ratio_psf'] = ratio
             psf_catalog.write(verbose=False)
             data = psf_catalog.data
-            for i, v in enumerate(values):
+            for i, v in enumerate(measured):
                 v['psf_catalog'] = str(psf_catalog.path)   # only once written: empty in failed rows
                 for k in PSF_KEYS + PSF_NB_KEYS[1:]:
                     if k in data.colnames:
@@ -510,7 +549,12 @@ def forced_image(target_img: ScienceImage,
                         obj.clear(verbose=False)
                     except Exception:
                         pass
-    return _target_rows(row, ra, dec, values)
+    rows = _target_rows(row, ra, dec, values)
+    for r, v, why in zip(rows, values, off_reasons or []):
+        if why is not None:   # not measured (also when no target is on the image or a later step failed): no values
+            r.update(dict.fromkeys(v), success=False, step='position',
+                     error=f"ValueError: target not on the image: {why}")
+    return rows
 
 
 def _empty_values(ra, psf: bool = False) -> List[dict]:
@@ -542,7 +586,8 @@ def _worker(args):
         rows = _target_rows(row, ra, dec, psf=bool(_config(config)['forced_photometry_psf'].get('enabled')))
     else:
         rows = forced_image(target_img, ra, dec, calibrate, config, True)
-    return dict(success=rows[0]['success'], rows=rows)   # one progress step per image
+    # one progress step per image; rows of targets not on the image fail on their own
+    return dict(success=any(r['success'] for r in rows), rows=rows)
 
 
 def forced_photometry(images: Union[str, Path, List],

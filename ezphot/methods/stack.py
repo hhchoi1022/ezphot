@@ -861,7 +861,7 @@ class Stack:
         combined_header['NCOMBINE'] = N
             
         # Remove unwanted header keywords
-        update_header_keywords_remove = ['IMAGEID', 'NOTE', 'MAG_*', 'ZP*', 'UL*', 'EZP*', 'APER*', 'SKYSIG']
+        update_header_keywords_remove = ['IMAGEID', 'NOTE', 'MAG_*', 'ZP*', 'UL*', 'EZP*', 'APER*', 'SKYSIG', 'NOISE_RATIO*']
         for pattern in update_header_keywords_remove:
             if '*' in pattern:
                 regex = re.compile('^' + pattern.replace('*', '.*') + '$')
@@ -1077,7 +1077,7 @@ class Stack:
         combined_header['DATE-LOC'] = Time(np.nanmean(values), format='jd').iso if values else None
 
         # --- Remove unwanted header keywords ---
-        update_header_keywords_remove = ['IMAGEID', 'NOTE', 'MAG_*', 'ZP*', 'UL*', 'EZP*', 'APER*', 'SKYSIG']
+        update_header_keywords_remove = ['IMAGEID', 'NOTE', 'MAG_*', 'ZP*', 'UL*', 'EZP*', 'APER*', 'SKYSIG', 'NOISE_RATIO*']
         for pattern in update_header_keywords_remove:
             if '*' in pattern:
                 regex = re.compile('^' + pattern.replace('*', '.*') + '$')

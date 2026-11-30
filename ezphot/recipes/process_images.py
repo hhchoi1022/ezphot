@@ -130,6 +130,8 @@ def process_image(target_img: ScienceImage,
         photcal['mag_lower'], photcal['mag_upper'] = D.MAG_RANGE.get(target_img.filter, D.MAG_RANGE_DEFAULT)
         photcal['mag_upper'] += mag_faint_shift
         photcal['ra_deg'], photcal['dec_deg'] = ra, dec
+        # Empty-aperture noise for UL3SKY/UL5SKY (n_empty_apertures) on image - bkgmap, off the source/invalid masks
+        photcal.update(target_bkg=bkg, target_srcmask=srcmask, target_ivpmask=ivpmask)
         target_img, catalog, refcat, photcal_update = target_img.photometric_calibration(target_catalog=catalog, **photcal)
         row['path'] = str(target_img.path)
         # photometry_sex never reads the header SEEING (it would depend on earlier runs), so feed it the

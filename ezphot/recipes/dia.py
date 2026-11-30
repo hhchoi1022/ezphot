@@ -16,7 +16,8 @@ Input is one or more summary CSVs of process_images or stack (success rows). One
 reference path, difference image, number of candidates/transients and, if ra/dec are given, the
 target's forced MAGSKY/MAGERR/ZPERR/UL5SKY in the 10" aperture (*_APER_3) on the difference image (local annulus
 background, empirical noise ratio and host Poisson term as forced_photometry does on sub_ images; a difference image
-without a finite ZP_APER_3 fails at step apply_zp), then ra, dec, noise_ratio, host_source and the normalisation QA
+without a finite ZP_APER_3 fails at step apply_zp; a target not on the difference image leaves them empty and the
+row as it is), then ra, dec, noise_ratio, host_source and the normalisation QA
 columns (_norm_qa; they change no value and no success). An image that cannot be opened fails at step load.
 While it runs, <out>.progress.json next to the summary counts the finished images (read by recipes.status).
 
@@ -225,7 +226,9 @@ def dia_image(target_img: ScienceImage,
             forced = forced_image(subtracted_img, ra, dec, 'header',
                                   {k: cfg[k] for k in ('forced_photometry', 'forced_photometry_sub')}, clear)[0]
             row.update({k: forced[k] for k in FORCED_KEYS + list(NOISE_KEYS)})
-            if not forced['success']:   # its error; step apply_zp: no finite ZP_APER_3 in the difference header
+            # its error; step apply_zp: no finite ZP_APER_3 in the difference header; step position (target not on
+            # the difference image): not a DIA failure, forced values empty
+            if not forced['success'] and forced['step'] != 'position':
                 row['step'] = 'apply_zp' if forced['step'] == 'apply_zp' else 'forced_photometry'
                 row['error'] = forced['error']
         if row['error'] is None:

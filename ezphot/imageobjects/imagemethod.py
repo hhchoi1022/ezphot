@@ -1177,7 +1177,12 @@ class ImageMethod:
                                 save_image: bool = True,
                                 zp_map: str = 'plane+r2+r4',
                                 zp_map_min_stars: int = 30,
-                                strict: bool = True   # too few reference stars -> InsufficientReferenceStarsError
+                                strict: bool = True,   # too few reference stars -> InsufficientReferenceStarsError
+                                # UL3SKY/UL5SKY from the measured noise of empty apertures (n_empty_apertures None: off)
+                                target_bkg: Union[Background, float, int] = None,
+                                target_srcmask: Mask = None,
+                                target_ivpmask: Mask = None,
+                                n_empty_apertures: int = 3000
                                 ):
         
         from ezphot.methods import PhotometricCalibration
@@ -1231,7 +1236,11 @@ class ImageMethod:
             save_image = save_image,
             zp_map = zp_map,
             zp_map_min_stars = zp_map_min_stars,
-            strict = strict)
+            strict = strict,
+            target_bkg = target_bkg,
+            target_srcmask = target_srcmask,
+            target_ivpmask = target_ivpmask,
+            n_empty_apertures = n_empty_apertures)
         
         return result
     

@@ -535,7 +535,8 @@ class Subtract:
                 save_fig = False,
                 save_refcat = False,
                 zp_map = None,   # regridded image: no 2-D ZP map
-                strict = False   # rough values for the transient criteria: go on with few reference stars
+                strict = False,   # rough values for the transient criteria: go on with few reference stars
+                n_empty_apertures = None   # depth not used here: no empty-aperture noise
                 )
         except:
             update_kwargs = dict(SEEING = (np.median(reprojected_target_catalog.data['FWHM_IMAGE']) * np.mean(reprojected_target_img.pixelscale),''))
@@ -665,7 +666,8 @@ class Subtract:
                     save_fig = False,
                     save_refcat = False,
                     zp_map = None,   # regridded image: no 2-D ZP map
-                    strict = False   # rough values (seeing, sky, saturation) for hotpants: go on with few reference stars
+                    strict = False,   # rough values (seeing, sky, saturation) for hotpants: go on with few reference stars
+                    n_empty_apertures = None   # depth not used here: no empty-aperture noise
                     )         
             except:
                 update_kwargs = dict(SEEING = (np.median(reference_catalog.data['FWHM_IMAGE']) * np.mean(reprojected_reference_img.pixelscale),''))

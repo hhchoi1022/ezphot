@@ -59,6 +59,8 @@ process_image(target_img, ra=None, dec=None, do_preprocess=False, do_platesolve=
   기본 100은 이전의 고정값과 같다.
 - 열: `path`(마지막으로 다룬 영상 = 이후 레시피가 읽는 영상), `raw_path`(입력), `telname`, `filter`, `obsdate`, `exptime`, `success`, `step`, `error`,
   `n_ref`(ZP 기준성 수), 헤더 값 `SEEING`, `ELLIP`, `SKYVAL`, `SKYSIG`, `ZP_APER_3`, `ZPERR_APER_3`, `UL5SKY_APER_3`, `K_COLOR_APER_3_g-r`.
+  다음 릴리스부터 `UL5SKY_APER_3`은 SKYSIG × √면적에 같은 영상의 빈 구멍 3000개로 잰 잡음비 `NOISE_RATIO_APER_3`(헤더·`.cat` 열)를 곱한 잡음으로 계산한다.
+  그래서 0.14.0 이하보다 얕다(단일 프레임 0.07–0.20, 스택 0.21–0.26 mag). 재지 못하면 비는 1이고 헤더 `NOISE_RATIO_OK = F`다.
   0.14.0부터 헤더 값(`DATE-OBS`·`EXPTIME` 등)을 읽지 못하면 그 영상만 `step='load'`로 실패한다(전에는 배치 전체가 멈춤).
 - 0.14.0부터 photcal이 재시도(등급 상한 +0.5, CLASS_STAR 하한 −0.1, 5회) 뒤에도 기준성이 `photcal.min_number_of_sources`(기본 10)보다 적으면
   그 영상은 `success=False`, `step='photometric_calibration'`(또는 `photometric_calibration_pass2`), `error='InsufficientReferenceStarsError: …'`다
@@ -118,6 +120,8 @@ dia_image(target_img, ra=None, dec=None, reference=None, config=None, clear=True
   `ra`/`dec`를 주었는데 차영상 헤더에 유한한 `ZP_APER_3`가 없으면 그 행은 `success=False`, `step='apply_zp'`이고 값 열은 비어 있다(0.7.12까지는 성공에
   빈 값; `ra`/`dec` 없이 돌리면 ZP를 보지 않아 그대로 성공).
   forced의 다른 실패는 `step='forced_photometry'`(그 오류 문구 그대로). 차영상 전체 카탈로그의 `apply_zp`가 실패해도 `step='apply_zp'`다.
+  Unreleased부터 타겟이 차영상 밖이면(forced_photometry의 `step='position'`, 2절 forced_photometry 실패 표현) dia 행은 실패하지 않고 forced 값 열·`noise_ratio`·`host_source`가 비며
+  `sub_*.circ.cat`을 쓰지 않는다(있던 파일은 그대로; 0.14.0까지: 유한하지 않은 위치는 `step='forced_photometry'` 실패, 유한하지만 밖이면 성공에 값 NaN·`ZPERR_APER_3` 헤더 값).
 - 정규화 QA(값과 `success`에 영향 없음, 파일을 쓰거나 지우지 않음): hotpants가 reference를 science 밝기에 맞춘 정도.
   - `norm_resid`: 필드 별의 10″ 개구 플럭스 비 차영상/science의 중앙값(맞으면 0). 별 = science 영상 옆 `<img>.fits.refcat`(process_images/stack의 ZP 기준성)의
     `X_WORLD`/`Y_WORLD`. 차영상 `sub_<name>`과 같은 격자의 `sci_<name>`(DIA가 쓴 science 재투영)에서 별마다 15–25″ 3σ 클립 평균을 빼고 10″ 지름 개구 합을 잰다.
@@ -250,8 +254,15 @@ forced_image(target_img, ra, dec, calibrate='header', config=None, clear=True) -
   차영상은 PSF 영상에서 잰 값)(4절 아래 `.psf.cat`), 0.12.1부터 그 뒤에 영상별 `psf_image`(`sci` | `conv`, 차영상의 PSF 영상)와 `noise_ratio_psf`(차영상 PSF 잡음비,
   자리가 모자라면 빈 칸)(둘 다 차영상만, 그 밖은 빈 칸), Unreleased부터 그 뒤에 영상별 `psf_neighbors`(`cat` | `missing`)와 타겟별 `NNEIGHBOR_PSF`
   (함께 맞춘 이웃 수, 정수)(둘 다 `neighbors`를 켰을 때만, 그 밖은 빈 칸).
-- 실패 표현: 한 영상의 타겟 행들은 `success`·`step`·`error`가 같다. 성공 판정은 두 방식 모두 카탈로그의 `ZP_APER_3`가 있고 유한한가이고,
+- 실패 표현: 한 영상의 타겟 행들은 `success`·`step`·`error`가 같다(영상 밖 타겟만 예외, 바로 아래). 성공 판정은 두 방식 모두 카탈로그의 `ZP_APER_3`가 있고 유한한가이고,
   `reference_stars`는 `n_ref > 0`도 필요하다. 아니면 `success=False`이고 `step='apply_zp'`(header: 헤더에 `ZP_APER_3`가 없거나 유한하지 않음; dia도 같다) 또는 `step='photometric_calibration'`(reference_stars: 기준성 0개 등). 영상을 열 수 없으면 `step='load'`, refcat이 없으면 `step='refcat'`.
+  Unreleased부터 영상 밖 타겟: 영상 WCS로 바꾼 위치가 유한하지 않거나 가장 큰 구멍이 픽셀 격자와 전혀 겹치지 않는 타겟(photutils가 NaN 합을 내는 경우와 같은
+  bounding-box 규칙)은 그 영상에서 재지 않는다. 그 행만 `success=False`, `step='position'`, `error='ValueError: target not on the image: <이유>'`이고
+  값 열(개구·`noise_ratio`·`host_source`·PSF)은 비어 있다. `.circ.cat`·`.psf.cat`에는 잰 타겟만 들어가고(`catalog`·`psf_catalog` 열은 같은 영상의 다른 행과 같지만 그 파일에 이 타겟은 없다), 나머지 타겟은
+  그 타겟들만 넘긴 것과 같은 값이다. 영상에 걸친 타겟이 하나도 없으면 그 영상의 모든 행이 `step='position'`(각자의 이유)이고 카탈로그를 쓰지 않는다(있던 파일은 그대로). 가장자리에 조금이라도 걸친 타겟은 전처럼 잰다.
+  그 영상의 뒤 단계가 실패해도 영상 밖 타겟 행은 `step='position'`이다. CLI 종료 코드는 1절 그대로(행 하나라도 실패하면 1)라 타일이 섞인 타겟 목록은 1을 낸다.
+  0.14.0까지: 유한하지 않은 위치가 하나라도 있으면 그 영상의 모든 행이 `step='forced_photometry'`(`ValueError: 'positions' must not contain any non-finite …`)로 실패했고,
+  유한하지만 영상 밖이면 `success=True`에 값 NaN(`ZP_APER_3`·`ZPERR_APER_3`은 헤더 값)이었다.
   `UL5SKY_APER_3`만 빈 칸이면 한계 등급을 구할 수 없었다는 뜻이고 성공은 그대로다. 99 같은 센티널은 쓰지 않는다(재지 못한 값은 NaN).
   PSF를 켰으면 개구 쪽이 성공한 뒤 PSF 단계 실패도 그 영상 행을 `success=False`로 만들고(개구 값 열은 채워진 채로 남는다) `step`은
   `psf`(차영상: `sci_`/`conv_` 없음, `CONVOL00`이 `TEMPLATE`·`IMAGE`가 아님, `ref_` 헤더에 `SEEING` 없음, 그 영상의 배경 계산 실패), `psf_refcat`(`.refcat` 없음;

@@ -113,7 +113,8 @@ class AperturePhotometry:
         positions over the whole image (fixed seed: the same positions for images of the same shape).
         r = 4-sigma-clipped std of net / pred, with net = aperture sum minus, given annulus_radii (r_in, r_out), the
         5-sigma-clipped annulus mean x area (the targets' estimator) and pred = sqrt(aperture sum of bkgrms**2) (the
-        targets' SKYSIG). Empty: largest aperture and annulus inside the image; no masked, non-finite or invalid pixel
+        targets' SKYSIG; a scalar bkgrms, without host, is one sigma per pixel: pred = bkgrms x sqrt(aperture area)).
+        Empty: largest aperture and annulus inside the image; no masked, non-finite or invalid pixel
         (|value| < 1e-20: 0, or the 1e-30 hotpants writes for invalid output pixels; assumes ADU-scale pixel values)
         in the largest aperture; with host
         (first 2n such positions), its flux in the largest aperture, minus its own annulus mean x area when
@@ -156,7 +157,10 @@ class AperturePhotometry:
         for i, r in enumerate(radii):
             aperture = CircularAperture(pos, r=r)
             net = np.asarray(aperture_photometry(data, aperture, mask=mask)['aperture_sum']) - local * aperture.area
-            pred = np.sqrt(np.asarray(aperture_photometry(variance, aperture, mask=mask)['aperture_sum']))
+            if np.ndim(bkgrms) == 0:   # one sigma per pixel; no masked pixel centre in the apertures: the full area
+                pred = float(bkgrms) * np.sqrt(aperture.area)
+            else:
+                pred = np.sqrt(np.asarray(aperture_photometry(variance, aperture, mask=mask)['aperture_sum']))
             z = net / pred
             z = z[np.isfinite(z)]
             if len(z) >= n_min:

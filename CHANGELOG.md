@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.15.0 (2026-11-30)
+사용처가 확인할 것: forced_photometry 요약에서 한 영상의 타겟 행들이 이제 `success`·`step`·`error`가 다를 수 있다(영상 밖 타겟만 `step='position'`).
+영상 밖 타겟이 섞인 실행의 종료 코드는 1이다(전에는 위치가 유한하면 0). `.circ.cat`·`.psf.cat`에는 잰 타겟만 들어간다.
+photcal 깊이 `UL3SKY_*`·`UL5SKY_*`가 빈 구멍 실측 잡음으로 얕아진다(10″ 단일 프레임 0.07–0.20, 스택 0.21–0.26 mag; 새 `NOISE_RATIO_*`).
+### 파괴적
+- `recipes.forced_photometry`(`forced_image`, CLI): 영상 밖 타겟은 그 영상에서 재지 않는다. 영상 밖 타겟은 영상 WCS로 바꾼 위치(`skycoord_to_pixel`, 0-based)가 유한하지 않거나
+  가장 큰 구멍(`aperture_diameter_arcsec` + `SEEING` × `aperture_diameter_seeing`)이 픽셀 격자와 전혀 겹치지 않는 타겟이다. 이 판정은 photutils가 NaN 합을 내는 bounding-box 규칙과 같다.
+  그 타겟 행만 `success=False`, `step='position'`, `error='ValueError: target not on the image: position not finite in the image WCS'`
+  (또는 `largest aperture outside the image (x=…, y=… px, image NX x NY)`)이고, 값 열(개구·`noise_ratio`·`host_source`·PSF)은 비어 있다.
+  `.circ.cat`·`.psf.cat`에는 잰 타겟만 들어간다(SIP 영상에서는 0.14.0의 같은 섞인 입력과 위치가 1e-4 px 미만 다를 수 있다). 영상에 걸친 타겟이 하나도 없으면 그 영상의 모든 행이
+  `step='position'`이고 카탈로그를 쓰지 않는다. 가장자리에 조금이라도 걸친 타겟은 전처럼 잰다. progress는 영상의 행 하나라도 성공하면 성공으로 센다.
+  파괴적으로 분류한 이유: 유한하지만 영상 밖인 타겟은 0.14.0까지 `success=True`에 값 NaN(`ZP_APER_3`·`ZPERR_APER_3`은 헤더 값, `.circ.cat`에 NaN 행)이었다.
+  이제는 실패 행이 되고, 그런 타겟이 섞인 실행의 CLI 종료 코드가 0에서 1로 바뀐다(실패 표현·종료 코드 계약).
+  요약에서 `success` 행만 쓰는 코드는 영향이 없다. 타겟 행의 `step`이 영상마다 같다고 가정한 코드는 `step='position'`을 따로 본다.
+  천구 WCS가 없거나 쓸 수 없는 영상도 이제 `step='position'`에서 실패한다(이전 `step='forced_photometry'`, 오류 문구도 다를 수 있다).
+- `recipes.dia`(`ra`/`dec`): 타겟이 차영상 밖이면(위 규칙) dia 행은 실패하지 않는다. forced 값 열·`noise_ratio`·`host_source`는 비고 `sub_*.circ.cat`은 쓰지 않는다.
+  0.14.0까지는 위치가 유한하지 않으면 `step='forced_photometry'` 실패였고, 유한하지만 밖이면 성공에 값 NaN·`ZPERR_APER_3`(헤더 값)·NaN 행 `.circ.cat`이었다.
+### 수치 변경
+- `PhotometricCalibration.photometric_calibration`(process_images·stack 포함): SExtractor 카탈로그(`SKYSIG` 열이 있는 카탈로그)의 깊이 `UL3SKY_<k>`·`UL5SKY_<k>`
+  (카탈로그·`.refcat` 열, 영상 헤더)가 얕아진다. 이전에는 SKYSIG × √mean(`NPIX_<k>`)였고, 이제 같은 영상의 무작위 빈 구멍 최대 3000개에서 잰 잡음을 쓴다.
+  r_k = σ_빈구멍,k / (SKYSIG × √`NPIX_<k>`)이고 UL = 이전 식 − 2.5 log10(r_k)다.
+  SKYSIG(SExtractor 전역 RMS)는 비가우시안 하늘에서 픽셀 σ보다 3–9 % 낮다. 또 픽셀 상관(단일 프레임의 CMOS 행 잡음·저주파 구조, 스택의 LANCZOS3 리샘플링)을 담지 않는다.
+  그래서 구멍 합의 잡음을 과소평가해 깊이가 실제보다 깊게 나왔다.
+  조사 실측(10″, 단일 14장·스택 6장): 단일 프레임 r 1.07–1.20(UL5 0.07–0.20 mag 얕아짐, 평균 0.14), 스택 1.21–1.27(0.21–0.26 mag).
+  구멍이 클수록 r가 크다(단일 3″ 1.10 → 15″ 1.17, 스택 1.17 → 1.26). baseline(T05785·T10796) 비교: V3(격리 HOME, 0.14.0 대비): 단일 5장(T05785 7DT03 m500 ×3, T10796 7DT14 m500, T08635 7DT12 m675) 10″ 비 1.126–1.227, `UL5SKY_APER_3` −0.129…−0.223 mag(평균 −0.178); N=3 스택 10″ 비 1.261, −0.252 mag. 헤더·카탈로그 `UL*SKY_*` 차이 = −2.5 log10(비)(잔차 3e-15), SKYSIG·ZP·ZPERR·MAG·MAGERR·MAGSKY·ZPPOS·MAGPOS·영상·마스크·배경·요약의 다른 열은 동일. 1·2차 패스 APER…APER_4 비 동일. DIA 차영상 forced(`sub_*.circ.cat`)·dia 요약은 바이트 동일(이중 보정 없음); `sub_`·`sci_` 헤더·`sci_*.refcat`은 science 값을 물려받아 함께 바뀐다.
+  `SKYSIG` 헤더·열, `ZP_*`, `MAG*_*`, `MAGERR_*`는 그대로다(`MAGERR` 배경 항은 이번 범위 밖).
+  빈 구멍 위치 규칙은 forced 차영상의 `NOISE_RATIO_APER_k`와 같다(예측 잡음은 bkgrms 맵이 아니라 SKYSIG 스칼라, 고리 배경 빼기 없음 — 같은 이름이지만 기준이 다르다)(`AperturePhotometry._empty_aperture_ratios`).
+  위치 조건은 이렇다: 가장 큰 구멍이 영상 안에 있고, 그 안에 소스 마스크·invalid 마스크·비유한·|값| < 1e-20 픽셀이 없다. seed가 고정이라 같은 shape의 영상은 같은 위치를 쓴다.
+  r_k는 4σ 클립 std다. 차이는 측정 대상(영상 − 배경, 고리 배경 없음)과 예측 잡음(bkgrms 맵 대신 SKYSIG)뿐이다.
+  process_images·stack은 그 실행의 bkgmap·소스 마스크·invalid 마스크를 메모리에서 넘긴다.
+  원 구멍(`APER`…`APER_6`, seeing 구멍 포함)은 직접 잰다. `UL*SKY_AUTO`는 평균 Kron 면적(`NPIX_AUTO`)에서 원 구멍 r를 면적에 대해 선형 보간한다(양끝은 끝값으로 고정).
+  재지 못하면 r = 1(이전 값)로 두고 `[WARNING]` 한 줄을 남기며 photcal은 계속한다. 재지 못하는 경우는 셋이다: 배경이나 소스 마스크가 없을 때,
+  구멍마다 빈 위치가 max(n // 4, 10) = 750개 미만일 때, 측정 중 예외가 날 때.
+  사용처 영향: 깊이로 프레임을 고르거나 비교하는 코드는 값이 얕아지고 순위가 바뀔 수 있다(target_photometry dedupe의 가장 깊은 UL5, visualize 등).
+  어두운 하늘 프레임의 깊이 우위(최대 0.13 mag)와 스택 깊이 이득(약 0.09 mag)이 과장되어 있던 것이 줄어든다. 0.14.0 이하 산출물의 깊이와 섞어 비교하지 않는다.
+  DIA 차영상 `sub_`는 science 헤더를 물려받으므로 `NOISE_RATIO_APER_k`·`UL5SKY_APER_k` 헤더도 science 값이다(차영상 자신의 잡음 아님).
+  영향 없는 경로: DIA 내부 재투영 science·reference의 rough photcal(헤더에 쓰지 않고 깊이를 쓰지 않음, `n_empty_apertures=None`으로 끔),
+  forced `.circ.cat`(`SKYSIG` 열 없음, 이미 자기 `UL3/UL5_APER_k` + ZP)과 PSF `calibrate_zp`. 그래서 forced 차영상의 r_k에 이중으로 곱해지지 않는다.
+  비용: process_images는 프레임마다 photcal을 두 번(1·2차 패스) 부르고, 그때마다 빈 구멍을 잰다. 추정은 호출당 약 1 s(조사 실측: 구멍 5종 × 3000개에 0.6 s), 프레임당 약 2 s다.
+  임시 메모리는 프로세스마다 최대 약 0.5 GB(61 Mpx 기준)다. V3 실측: 측정 호출당 0.76–0.92 s, 프레임당 1.5–1.8 s(process_images 1장 wall 31–35 s → +0.8–1.8 s), 스택 +4 s; 최대 RSS 변화 없음, 쓰기량 변화 없음.
+### 추가
+- `PhotometricCalibration.photometric_calibration`·`ImageMethod.photometric_calibration`: 마지막에 새 인자 4개가 붙는다.
+  `target_bkg=None`, `target_srcmask=None`, `target_ivpmask=None`, `n_empty_apertures=3000`(위 「수치 변경」).
+  배경·마스크가 `None`이면 영상 savepath의 `.bkgmap`·`.srcmask`·`.invalidmask` 사이드카가 있을 때 그것을 읽는다(읽는 시간이 든다).
+  `n_empty_apertures=None`(또는 0)이면 이전 동작이다(깊이는 SKYSIG만으로 계산하고 새 열·키를 쓰지 않는다).
+- 새 열·헤더 키: 카탈로그·`.refcat` 열 `NOISE_RATIO_<k>`(`NPIX_<k>`가 있는 등급 열마다; `APER`…`APER_6`, `AUTO`, NaN = 재지 못함).
+  헤더 `HIERARCH NOISE_RATIO_<k>`(재지 못하면 1)와 `HIERARCH NOISE_RATIO_OK`(재지 못한 열이 하나라도 있으면 `F`)도 쓴다. 이름은 forced 차영상 `.circ.cat`의 `NOISE_RATIO_APER_k` 열과 같고,
+  뜻도 같다(측정 잡음 / 예측 잡음). 다만 여기서는 예측 잡음이 SKYSIG × √면적이다.
+- `Stack`: 코애드 헤더에서 첫 입력의 `NOISE_RATIO*` 키를 지운다(`UL*`·`SKYSIG`처럼). 코애드 photcal이 실패한 경우 입력 프레임 값이 남지 않게 하려는 것이다.
+### 수정
+- `recipes.forced_photometry`: 영상 밖 타겟이 하나라도 섞이면 그 영상의 모든 행이 실패하던 문제를 고쳤다(여러 타일의 좌표를 함께 넘긴 경우 등).
+  원인은 WCS 변환이 비유한 위치를 내고, photutils `CircularAperture`가 그 위치를 받지 않아 `ValueError: 'positions' must not contain any non-finite …`가 나는 것이었다.
+  이제 나머지 타겟은 그 타겟들만 넘긴 실행과 같은 값으로 잰다. 개구·`--psf`·차영상(`sub_`의 개구와 PSF) 경로 모두 같은 타겟 집합을 쓴다.
+  모든 타겟이 영상에 걸친 입력은 전과 같다(같은 위치 배열, 같은 호출).
+
 ## 0.14.0 (2026-11-29)
 (0.14.0: 파괴적 변경 셋(DIA 카탈로그 구멍 열의 뜻, 기준성이 모자란 photcal의 예외, photcal save_image가 헤더만 쓰는 경우)과 수치 변경 여러 개, 속도 개선(소스 마스크 문턱이 1e-6 수준으로 움직이는 것 하나 말고는 수치·출력 동일).) 사용처가 확인할 것:
 DIA `sub_*.cat`·`.candidate`·`.transient`의 `*_APER_k`를 읽는 코드(열 뜻 변경), IMAGE 방향 차영상의 ZP, median 스택의 오차·검출 수·`EGAIN`,
