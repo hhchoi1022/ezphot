@@ -112,7 +112,8 @@ class ImageMethod:
                     save: bool = False,
                     verbose: bool = True,
                     dark_exptime_fallback: bool = False,
-                    master_max_days: float = 100
+                    master_max_days: float = 100,
+                    linearity: bool = True
                     ):
         """
         Correct bias, dark, and flat.
@@ -133,6 +134,9 @@ class ImageMethod:
             (see Preprocess.get_masterframe).
         master_max_days : float, optional
             max_days of get_masterframe for the bias, dark and flat that are not given (default 100).
+        linearity : bool, optional
+            7DT linearity correction between the dark subtraction and the flat division (default True; only 7DT GAIN 2750
+            1x1 frames of a camera in the table, header LINCOR etc.; see Preprocess.correct_bdf).
 
         Returns
         -------
@@ -166,7 +170,8 @@ class ImageMethod:
             dark_image = dark_image,
             flat_image = flat_image,
             save = save,
-            verbose = verbose
+            verbose = verbose,
+            linearity = linearity
         )
         return calib_image
     

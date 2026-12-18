@@ -90,7 +90,8 @@ The dominant execution flow is:
 
 The package version is `0.5.0`, requires Python 3.9 or newer, and has no
 installed command-line entry point. `setup.py` reads dependencies directly from
-`requirements.txt`; `MANIFEST.in` includes configuration and utility resources,
+`requirements.txt`; `MANIFEST.in` includes configuration and utility resources
+and the 7DT linearity table `ezphot/methods/data/linearity_function_FINAL_smooth.csv`,
 and excludes `ezphot/analysis` and generated documentation.
 
 Root maintenance files need care:
@@ -284,6 +285,13 @@ Because multiprocessing workers reconstruct or inspect image objects, code using
 applies bias, dark, flat, bias+dark, or full BDF correction. The implementations
 use `ccdproc`, propagate relevant headers and status, and return new image objects.
 Master discovery depends on the configured directory hierarchy and image metadata.
+Full BDF correction (`correct_bdf`, `linearity=True` by default) also divides 7DT
+GAIN 2750 1x1 frames, between the dark subtraction and the flat division, by the
+camera's linearity function r(raw - bias) from the package table
+`methods/data/linearity_function_FINAL_smooth.csv` (camera = raw `CAM_ID`, else the
+`_C<id>` of the master bias file name; only cameras in the table; not applied again
+when the input has `LINCOR = T`) and records `LINCOR` and related `LIN*` header
+cards; `linearity=False` turns it off, and the separate bias/dark/flat methods never apply it.
 
 ### Masks: `methods/maskgenerator.py`
 

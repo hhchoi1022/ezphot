@@ -2,6 +2,8 @@
 
 #%%
 import inspect
+import hashlib
+import re
 from pathlib import Path
 from typing import List, Union
 from functools import reduce
@@ -18,6 +20,42 @@ from ccdproc import CCDData
 from ezphot.helper import Helper
 from ezphot.imageobjects import ScienceImage, CalibrationImage, MasterImage
 from ezphot.methods import Stack
+
+# 7DT linearity function r(L) per camera (CAM_ID), r = recorded / linear signal at the level L = raw - bias [ADU]:
+# package copy of the final smoothed table (cam, logL = log10 L 0.0..4.6 step 0.1, r, ...; measured at GAIN 2750, 1x1).
+# Read and sha256-checked once per process (_linearity_table); used by correct_bdf.
+_LINEARITY_PATH = Path(__file__).resolve().parent / 'data' / 'linearity_function_FINAL_smooth.csv'
+_LINEARITY_SHA256 = 'e065e390f75ff30c8dcadb4c674b81daa2e8bf97a5e3bbca0ce5ea26b4d4c9e6'
+_LINEARITY_CACHE = None
+
+
+def _linearity_table():
+    """{camera ID: (log10 L, r)} of the package linearity table. ValueError if its sha256 is not the expected one."""
+    global _LINEARITY_CACHE
+    if _LINEARITY_CACHE is None:
+        content = _LINEARITY_PATH.read_bytes()
+        sha256 = hashlib.sha256(content).hexdigest()
+        if sha256 != _LINEARITY_SHA256:
+            raise ValueError(f"Linearity table {_LINEARITY_PATH} has sha256 {sha256}, expected {_LINEARITY_SHA256}")
+        tbl = ascii.read(content.decode(), format='csv')
+        cams = np.asarray(tbl['cam'], dtype=int)
+        logL = np.asarray(tbl['logL'], dtype=float)
+        r = np.asarray(tbl['r'], dtype=float)
+        table = {}
+        for cam in np.unique(cams):
+            order = np.argsort(logL[cams == cam])
+            table[int(cam)] = (logL[cams == cam][order], r[cams == cam][order])
+        _LINEARITY_CACHE = table
+    return _LINEARITY_CACHE
+
+
+def _linearity_ratio(L, logL, r, nrows: int = 512):
+    """r(L) as float32: interpolated in log10 L, L < 1 ADU -> 1 ADU, end values beyond the table, NaN stays NaN.
+    In blocks of nrows rows (np.interp returns float64: no full-size float64 array)."""
+    ratio = np.empty(L.shape, dtype=np.float32)
+    for i in range(0, L.shape[0], nrows):
+        ratio[i:i + nrows] = np.interp(np.log10(np.maximum(L[i:i + nrows], 1.0)), logL, r)
+    return ratio
 
 
 #%%
@@ -269,6 +307,7 @@ class Preprocess:
                     flat_image: Union[CalibrationImage, MasterImage],
                     save : bool = False,
                     verbose: bool = True,
+                    linearity: bool = True,
                     **kwargs
                     ):
         """
@@ -286,6 +325,15 @@ class Preprocess:
             The flat image to correct bias, dark, and flat.
         save : bool, optional
             Whether to save the corrected image.
+        linearity : bool, optional
+            7DT linearity correction (default True). Between the dark subtraction and the flat division the image is divided
+            by r(L) of the camera, L = raw - bias per pixel [ADU] (dark included, before the flat), so the result is the
+            uncorrected image / r(L). Applied only to 7DT frames with GAIN 2750 and binning 1 (the conditions of the table)
+            whose camera is in the package table ezphot/methods/data/linearity_function_FINAL_smooth.csv; camera = the raw
+            header CAM_ID, else the _C<id> of the bias file name (if both exist and differ, CAM_ID with a warning).
+            Other frames, or False, give the same image as without it. A frame whose header has LINCOR = T is not corrected again.
+            Header: LINCOR (applied), LINCAM (camera), LINSRC ('CAM_ID' or 'BIASPATH'), LINBCAM (bias-name camera, only when
+            it differs from CAM_ID), LINTAB (sha256 of the table, applied only), LINWHY (reason, not applied only).
         **kwargs : dict, optional
             Additional keyword arguments.
 
@@ -315,8 +363,12 @@ class Preprocess:
         dark_ccddata = ccdproc.CCDData(data = dark_image.data, meta = dark_image.header, unit = 'adu')
         flat_ccddata = ccdproc.CCDData(data = flat_image.data, meta = flat_image.header, unit = 'adu')
 
+        # 7DT linearity: (log10 L, r) of the camera or None, and its header cards (None = keep the cards of an earlier correction)
+        linearity_xy, linearity_cards = self._linearity_setup(target_img = target_img, bias_image = bias_image, linearity = linearity)
+
         # Perform bias, dark, flat correction
-        calib_data = self._correct_bdf(tgt_data = sci_ccddata, bias_data = bias_ccddata, dark_data = dark_ccddata, flat_data = flat_ccddata)        
+        calib_data = self._correct_bdf(tgt_data = sci_ccddata, bias_data = bias_ccddata, dark_data = dark_ccddata, flat_data = flat_ccddata,
+                                       linearity_xy = linearity_xy)
 
         # Determine data types and convert to selected data type
         tgt_dtype = target_img.data.dtype
@@ -338,6 +390,12 @@ class Preprocess:
             FCORTIME = Time.now().isot,
             FLATPATH = str(flat_image.path),
         )
+        if linearity_cards is not None:
+            # Only this run's linearity cards: drop the ones an earlier run left that this run does not write
+            for key in ('LINCAM', 'LINSRC', 'LINBCAM', 'LINTAB', 'LINWHY'):
+                if key not in linearity_cards and key in calib_data.header:
+                    del calib_data.header[key]
+            update_header_kwargs.update(linearity_cards)
         
         
         calib_data.header.update(update_header_kwargs)
@@ -358,11 +416,62 @@ class Preprocess:
             calib_image.write(verbose = verbose)
         return calib_image
     
-    def _correct_bdf(self, tgt_data : CCDData, bias_data : CCDData, dark_data : CCDData, flat_data : CCDData):
+    def _correct_bdf(self, tgt_data : CCDData, bias_data : CCDData, dark_data : CCDData, flat_data : CCDData, linearity_xy : tuple = None):
         bcalib_data = self._correct_bias(tgt_data = tgt_data, bias_data = bias_data)
         dbcalib_data = self._correct_dark(tgt_data = bcalib_data, dark_data = dark_data)
+        if linearity_xy is not None:
+            # Linearity: divide by r(L), L = raw - bias (= bcalib_data: dark included, before the flat). The flat division
+            # is linear, so the result is the uncorrected image / r(L). In place on ccdproc's new result array (not the raw).
+            dbcalib_data.data /= _linearity_ratio(bcalib_data.data, *linearity_xy)
         fdbcalib_data = self._correct_flat(tgt_data = dbcalib_data, flat_data = flat_data)
         return fdbcalib_data
+
+    def _linearity_setup(self, target_img, bias_image, linearity: bool):
+        """Linearity step of correct_bdf: ((log10 L, r) of the camera, or None) and the header cards.
+
+        Cards None (nothing written) for a frame whose header already has LINCOR = T: it is not corrected again.
+        Not applied: LINCOR = F and the reason in LINWHY. A warning only for 7DT GAIN 2750 1x1 frames that are not corrected
+        (no camera ID, camera not in the table) and for a CAM_ID that differs from the camera of the bias file name.
+        """
+        name = target_img.path.name
+        header = target_img.header
+        if header.get('LINCOR') is True:
+            if linearity:
+                print(f"[WARNING] {name}: linearity correction already applied (LINCOR = T); not applied again")
+            return None, None
+        if not linearity:
+            return None, dict(LINCOR = False, LINWHY = 'off')
+        if target_img.observatory != '7DT':
+            return None, dict(LINCOR = False, LINWHY = 'not 7DT')
+        gain, binning = target_img.gain, target_img.binning
+        if gain != 2750:
+            return None, dict(LINCOR = False, LINWHY = f'GAIN {gain} (table: 2750)')
+        if binning != 1:
+            return None, dict(LINCOR = False, LINWHY = f'binning {binning} (table: 1)')
+
+        # Camera: raw header CAM_ID ('31204', padded; not in 2025 raw headers), else the _C<id> of the master bias file name
+        # (masters have no CAM_ID). get_masterframe does not look at the camera, so the two can differ after a camera swap.
+        try:
+            cam_raw = int(str(header['CAM_ID']).strip())
+        except (KeyError, ValueError):
+            cam_raw = None
+        bias_name = Path(bias_image.path).name
+        match = re.search(r'_C(\d+)\.fits$', bias_name)
+        cam_bias = int(match.group(1)) if match else None
+        cam = cam_raw if cam_raw is not None else cam_bias
+        if cam is None:
+            print(f"[WARNING] {name}: no camera ID (no CAM_ID in the header, no _C<id> in {bias_name}); linearity correction not applied")
+            return None, dict(LINCOR = False, LINWHY = 'no camera ID')
+        cards = dict(LINCAM = cam, LINSRC = 'CAM_ID' if cam_raw is not None else 'BIASPATH')
+        if cam_raw is not None and cam_bias is not None and cam_raw != cam_bias:
+            print(f"[WARNING] {name}: CAM_ID {cam_raw} differs from the camera {cam_bias} of the master bias {bias_name}; "
+                  f"linearity function of {cam_raw} used")
+            cards['LINBCAM'] = cam_bias
+        table = _linearity_table()
+        if cam not in table:
+            print(f"[WARNING] {name}: camera {cam} not in the linearity table; linearity correction not applied")
+            return None, dict(LINCOR = False, **cards, LINWHY = f'camera {cam} not in table')
+        return table[cam], dict(LINCOR = True, **cards, LINTAB = _LINEARITY_SHA256)
     
     def correct_bd(self, target_img: ScienceImage, 
                    bias_image: Union[CalibrationImage, MasterImage], 

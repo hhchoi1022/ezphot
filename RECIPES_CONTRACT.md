@@ -50,13 +50,17 @@
 ```python
 process_images(images, ra=None, dec=None, do_preprocess=False, do_platesolve=True, config=None,
                mag_faint_shift=0.0, n_proc=4, out=None, verbose=True, dark_exptime_fallback=False,
-               master_max_days=100) -> pandas.DataFrame
+               master_max_days=100, linearity=True) -> pandas.DataFrame
 process_image(target_img, ra=None, dec=None, do_preprocess=False, do_platesolve=True, config=None,
-              mag_faint_shift=0.0, clear=True, bkgrms=None, dark_exptime_fallback=False, master_max_days=100) -> dict
+              mag_faint_shift=0.0, clear=True, bkgrms=None, dark_exptime_fallback=False, master_max_days=100,
+              linearity=True) -> dict
 ```
 - `images`: `ImageSet` 또는 `ScienceImage` 목록. config 섹션: `circularmask`, `invalidmask`, `sourcemask`, `bkgmap`, `bkgrms`, `photometry`, `photcal`.
 - `master_max_days`(CLI `--master-max-days`): `do_preprocess`일 때 `correct_bdf`가 master bias·dark·flat 세 가지를 찾는 기간(일, `get_masterframe`의 `max_days`).
   기본 100은 이전의 고정값과 같다.
+- `linearity`(CLI `--no-linearity`로 끔): `do_preprocess`일 때 `correct_bdf`의 7DT 선형성 보정(기본 켬). 7DT·`GAIN` 2750·1x1이고 카메라(raw `CAM_ID`,
+  없으면 master bias 파일명의 `_C<id>`)가 패키지 표에 있는 프레임만 dark 빼기 뒤·flat 나누기 앞에 r(raw − bias)로 나눈다. 다른 프레임과 `--preprocess` 없는 실행은 그대로다.
+  처리 영상 헤더 `LINCOR`(적용 여부)·`LINCAM`·`LINSRC`·`LINBCAM`·`LINTAB`·`LINWHY`(`Preprocess.correct_bdf` 참고). summary 열은 그대로다.
 - 열: `path`(마지막으로 다룬 영상 = 이후 레시피가 읽는 영상), `raw_path`(입력), `telname`, `filter`, `obsdate`, `exptime`, `success`, `step`, `error`,
   `n_ref`(ZP 기준성 수), 헤더 값 `SEEING`, `ELLIP`, `SKYVAL`, `SKYSIG`, `ZP_APER_3`, `ZPERR_APER_3`, `UL5SKY_APER_3`, `K_COLOR_APER_3_g-r`.
   다음 릴리스부터 `UL5SKY_APER_3`은 SKYSIG × √면적에 같은 영상의 빈 구멍 3000개로 잰 잡음비 `NOISE_RATIO_APER_3`(헤더·`.cat` 열)를 곱한 잡음으로 계산한다.

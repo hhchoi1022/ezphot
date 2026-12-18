@@ -18,9 +18,11 @@ Python:
 
 CLI (images are found with DataBrowser('scidata') unless --paths is given):
     python -m ezphot.recipes.process_images --objname EG21 --observatory 7DT --filter m400 \
-        --ra 76.3 --dec -68.0 --n-proc 4 [--no-platesolve] [--preprocess [--dark-fallback] [--master-max-days 100]] \
+        --ra 76.3 --dec -68.0 --n-proc 4 [--no-platesolve] [--preprocess [--dark-fallback] [--master-max-days 100] [--no-linearity]] \
         [--out summary.csv]
     --master-max-days : with --preprocess, search window in days of the master bias, dark and flat (default 100).
+    --no-linearity : with --preprocess, skip the 7DT linearity correction of correct_bdf (default on; applied only to 7DT
+    GAIN 2750 1x1 frames of a camera in the table, see Preprocess.correct_bdf).
     --dark-fallback : with --preprocess, pick the nearest master group from darks of any exposure; in its nearest night
     with a dark not shorter than the frame, use the frame's exposure, else the shortest longer one (scaled by EXPTIME);
     see Preprocess.get_masterframe.
@@ -78,7 +80,8 @@ def process_image(target_img: ScienceImage,
                   clear: bool = True,
                   bkgrms: Errormap = None,
                   dark_exptime_fallback: bool = False,
-                  master_max_days: float = 100) -> dict:
+                  master_max_days: float = 100,
+                  linearity: bool = True) -> dict:
     """Run the chain on one image. Never raises; returns a summary row with success/error.
 
     mag_faint_shift : added to the per-filter reference-star faint limit (mag_upper), e.g. 1.5
@@ -86,6 +89,7 @@ def process_image(target_img: ScienceImage,
     bkgrms : use this error map instead of calculating one (stacks keep the propagated bkgrms).
     dark_exptime_fallback : passed to correct_bdf (do_preprocess only).
     master_max_days : passed to correct_bdf (do_preprocess only): max_days of the master bias, dark and flat search.
+    linearity : passed to correct_bdf (do_preprocess only): 7DT linearity correction.
     """
     cfg = _config(config)
     row = dict(path=str(target_img.path), raw_path=str(target_img.path), telname=None, filter=None,
@@ -101,7 +105,7 @@ def process_image(target_img: ScienceImage,
         if do_preprocess:
             row['step'] = 'correct_bdf'
             target_img = target_img.correct_bdf(save=True, verbose=False, dark_exptime_fallback=dark_exptime_fallback,
-                                                master_max_days=master_max_days)
+                                                master_max_days=master_max_days, linearity=linearity)
             row['path'] = str(target_img.path)
         if do_platesolve and _needs_platesolve(target_img):
             row['step'] = 'platesolve'
@@ -177,7 +181,8 @@ def process_images(images: Union[ImageSet, List[ScienceImage]],
                    out: Union[str, Path] = None,
                    verbose: bool = True,
                    dark_exptime_fallback: bool = False,
-                   master_max_days: float = 100) -> pd.DataFrame:
+                   master_max_days: float = 100,
+                   linearity: bool = True) -> pd.DataFrame:
     """Run process_image over an ImageSet / list and return (and save) the summary table."""
     imgs = list(images.target_images) if isinstance(images, ImageSet) else list(images)
     if len(imgs) == 0:
@@ -189,7 +194,7 @@ def process_images(images: Union[ImageSet, List[ScienceImage]],
     out.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     tasks = [(img, ra, dec, do_preprocess, do_platesolve, config, mag_faint_shift, True, None, dark_exptime_fallback,
-              master_max_days) for img in imgs]
+              master_max_days, linearity) for img in imgs]
     rows = run_tasks(_worker, tasks, n_proc, out)
     summary = pd.DataFrame(rows)
     summary.to_csv(out, index=False)
@@ -232,6 +237,8 @@ def main(argv=None):
                          'dark not shorter than the frame; same exposure, else the shortest longer dark (scaled)')
     ap.add_argument('--master-max-days', type=float, default=100,
                     help='with --preprocess: search window in days of the master bias, dark and flat (default 100)')
+    ap.add_argument('--no-linearity', action='store_true',
+                    help='with --preprocess: skip the 7DT linearity correction of correct_bdf (default on)')
     ap.add_argument('--no-platesolve', action='store_true')
     ap.add_argument('--no-figures', action='store_true', help='do not save the diagnostic PNGs (faster)')
     ap.add_argument('--faint-shift', type=float, default=0.0,
@@ -248,7 +255,7 @@ def main(argv=None):
     summary = process_images(imgs, ra=a.ra, dec=a.dec, do_preprocess=a.preprocess,
                              do_platesolve=not a.no_platesolve, config=config, mag_faint_shift=a.faint_shift,
                              n_proc=a.n_proc, out=a.out, dark_exptime_fallback=a.dark_fallback,
-                             master_max_days=a.master_max_days)
+                             master_max_days=a.master_max_days, linearity=not a.no_linearity)
     return 0 if summary['success'].all() else 1
 
 

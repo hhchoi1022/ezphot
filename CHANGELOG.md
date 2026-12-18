@@ -1,5 +1,68 @@
 # Changelog
 
+## 0.19.0 (2026-12-18)
+사용처가 확인할 것: 7DT raw를 `correct_bdf`로 전처리하면(`process_images --preprocess`, `ImageMethod.correct_bdf`, `Preprocess.correct_bdf`) **기본으로 선형성 보정이 들어간다**.
+전처리 없이 이미 처리된 영상에서 시작하는 레시피(`--preprocess` 없는 process_images, stack, dia, forced_photometry, target_photometry, qa, visualize)와
+baseline(`tests/baseline/T05785`·`T10796`, `--preprocess` 없이 만든 요약)은 바뀌지 않는다. 7DT가 아닌 망원경과, 7DT라도 조건 밖(아래)인 프레임은 영상 값이 그대로이고 헤더 카드만 붙는다.
+### 수치 변경
+- `Preprocess.correct_bdf`·`ImageMethod.correct_bdf`(→ `process_images --preprocess`): 새 인자 `linearity=True`(기본 켬; 맨 끝, `Preprocess`는 `verbose` 뒤·`**kwargs` 앞).
+  dark 빼기 뒤·flat 나누기 앞에 화소마다 r(L)로 나눈다. L = raw − master bias [ADU](dark 포함, flat 전), r = 그 수준에서 기록된 신호 ÷ 선형 신호.
+  flat 나누기가 선형이므로 결과 = 이전 처리 영상 ÷ r(L)이다(float32 반올림 수준). r은 카메라별 표를 log10 L에서 직선 보간하고, L < 1 ADU(0·음수 포함)는 1 ADU 값,
+  표 끝(10^4.6 ≈ 39 811 ADU) 위는 끝값, NaN 화소는 NaN 그대로다. 이전 동작은 `linearity=False`(CLI `--no-linearity`).
+  - 표: 7DT 카메라 16대(CAM_ID 31090, 31091, 31093, 31102, 31116, 31145, 31164, 31165, 31166, 31167, 31204, 31232, 31234, 31235, 31241, 31243) × log10 L 0.0–4.6(0.1 간격).
+    암영상 노출 사다리로 잰 카메라별 최종 함수(2026-12-13 확정, 1 000 ADU 위를 매끄럽게 한 판, `GAIN` 2750·1x1·−10 ℃에서 측정)의 사본을 패키지 데이터
+    `ezphot/methods/data/linearity_function_FINAL_smooth.csv`(sha256 `e065e390f75ff30c8dcadb4c674b81daa2e8bf97a5e3bbca0ce5ea26b4d4c9e6`)로 넣었다.
+    프로세스마다 처음 쓸 때 한 번 읽고, sha256이 다르면 `ValueError`(그 프레임의 `correct_bdf` 실패)다. HOME의 `~/ezphot/config` 사본을 거치지 않는다. 표가 바뀌면 ezphot 버전과 함께 바뀐다.
+  - 적용 조건: 7DT(`telinfo` telescope) and 헤더 `GAIN == 2750` and binning(`BINNING`/`XBINNING`) 1 and 카메라가 표에 있음.
+    카메라 = raw 헤더 `CAM_ID`, 없으면 master bias 파일명의 `_C<id>`(master에는 `CAM_ID`가 없다; 2025년 raw에도 없다).
+    둘 다 있고 다르면 `CAM_ID`의 함수로 보정하고 경고 한 줄을 낸다(`get_masterframe`은 카메라를 보지 않아 카메라 교체 직후 다른 카메라의 master가 뽑힐 수 있다; 이 변경은 master 선택을 바꾸지 않는다).
+  - 조건 밖(보정 안 함, 영상 값은 이전과 같다): 7DT 외 망원경, 7DT LOW(`GAIN` 0·1)와 2x2(경고 없음), 표에 없는 카메라(2023–2025 구형 카메라 C30002·C30006·C36666·C30193 등)와
+    카메라를 정하지 못한 7DT `GAIN` 2750 1x1 프레임(경고 한 줄 `[WARNING] <파일명>: camera <id> not in the linearity table; …` / `no camera ID …`). 실패로 만들지 않는다.
+    헤더 `LINCOR = F`와 이유 `LINWHY`가 붙는다(아래 「추가」).
+  - 바뀌는 값: 처리 영상 화소. r(3.16 ADU) 0.83–0.92, r(10) 0.88–0.94, r(20) 0.91–0.96, r(100) 0.98–1.00, 100–1 000 ADU 0.979–1.014(카메라 31090은 250 ADU 근처 1.014),
+    1 259 ADU 위 1.0002–1.0005(상수)이므로, 화소 값이 L 3.16 ADU 이하에서 8–21 %, 10 ADU에서 6–14 %, 100 ADU에서 0–2 % 커지고
+    1 259 ADU 위에서는 0.02–0.05 % 작아진다(5만 ADU에서 약 26 ADU 이하).
+    그 영상에서 만든 `.bkgmap`·`.bkgrms`·소스 마스크·검출·카탈로그(`FLUX_*`·`MAG_*`·`MAGERR_*`)·`SKYVAL`(레시피 요약에서는 배경을 뺀 영상에서 재므로 0 그대로)·`SKYSIG`·ZP·`K_COLOR_*`·`SEEING`·`UL*SKY_*`·PSF가 모두 바뀐다.
+    master 프레임 자체(bias·dark·flat 생성)는 보정하지 않는다(flat은 L 수천 ADU라 r 1.0002–1.0005, dark는 L < 1 ADU 영역).
+  - 근거(시험 드라이버, 이 변경 전): 7DT 단일 프레임 9장의 아카이브 처리 영상을 같은 정의(÷ r(raw − bias), 카메라 = bias 파일명)로 나눈 판과 나누지 않은 판을 0.18.0 코드로 측광해
+    카탈로그 등급 대비 플럭스(밝은 별 ZP로 맞춤)를 비교했다. 하늘 < 15 ADU인 붉은 단일 4장(m825·m875)에서 ZP 별 등급 범위의 어두운 끝 + 2.75 mag(S/N ≈ 10) 별의 플럭스 부족이
+    10″ 개구 −48 → −6 ± 7 mmag, PSF(전역 배경) −37 → −7 ± 6 mmag(4장 가중 평균; +1.75 mag에서 10″ −28 → −3 ± 5)로 줄었다.
+    같은 별의 보정 효과(보정 후/전 플럭스 비)는 하늘 수준과 함수로 만든 앞 모형 예측과 0.15.0 코드에서 0–5 mmag, 0.18.0 코드에서 2–13 mmag 차이였다.
+    같은 시험에서 하늘 약 20 ADU인 m675 1장(카메라 31166, 별이 많아 오차가 작다)은 보정 전에도 +2.75 mag 구간의 10″ 하락이 작았고, 그 구간이
+    10″ −9 → +15 ± 6 mmag(과보정 쪽), PSF(전역 배경) −16 → +4 ± 4 mmag였다(원인 미확인; +1.75 mag에서는 10″ −16 → −2 ± 3).
+    0.15.0 코드 시험에서 하늘 141 ADU i 프레임은 10″ +22 → +9 ± 5, PSF +24 → +16 ± 4 mmag로 남았고, 밝은 별 ZP는 −5…+5 mmag, 어두운 프레임의 하늘 준위는 약 +10 %(10.0 → 11.0 ADU) 바뀌었다.
+  - 영향 크기(`correct_bdf` 경로 실측; 위 근거의 7DT 단일 9장을 raw에서 다시 처리, 하늘 L 10–14 ADU m825·m875 4장 / 20–28 ADU m675·m700·m775 4장 / 142 ADU i 1장 순; 10″ = `*_APER_3`):
+    `linearity=True` 결과 × r(L) = `linearity=False` 결과(최대 상대 차 1.8e-7, NaN 위치 같음), `linearity=False` 결과 = 기존 아카이브 처리 영상(|값| > 1 ADU 화소에서 값 동일).
+    하늘의 r 0.89–0.91 / 0.92–0.95 / 1.003, L < 10 ADU 화소 비율 32–49 / 5–16 / 0 %.
+    `process_images --preprocess` 켬 − 끔(`--no-linearity`): `SKYSIG` +7–9 / +2–4 / −2 %, `ZP_APER_3` +2.6…+10.9 / −1.6…0 / −0.8 mmag
+    (레시피 ZP 별이 범위의 어두운 쪽에 몰려 있어 `ZP_APER_3` 변화가 S/N ≥ 50 별 중앙값보다 1.3–2배 크다),
+    `UL5SKY_APER_3` −0.06…−0.08 / −0.02…−0.05 / +0.02 mag(음수 = 얕아짐), 검출 수 −2…−3 / −1 / +0.3 %(S/N < 10·FLAGS > 0 원천), `n_ref` −12…+3,
+    `SEEING` |Δ| ≤ 0.8 %(별 선택이 바뀐 1장 −5 %), `K_COLOR_APER_3_g-r` −0.008…+0.002 / |Δ| ≤ 0.0003 / +0.0005(장별로 유의하지 않음).
+    위치로 맞춘 같은 별의 10″ 보정 등급(음수 = 밝아짐)은 기준성 등급 범위 안 −1…+11 mmag(범위 밝은 끝과 그보다 밝은 비포화 별은 거의 `ZP_APER_3` 변화만큼 어두워진다), 범위 어두운 끝 +2.75 mag에서 −32…−46 / −4…−25 / +16 mmag이고,
+    보정 후/전 플럭스 비는 위 근거의 시험 드라이버 값과 8장 1.6 mmag, m875 1장 5.6 mmag 안에서 같다. 기준성 대비 잔차는 이 경로에서 다시 재지 않았고 위 근거의 값을 따른다.
+    한계 근처 원천도 플럭스가 4–5 % 커져 S/N은 약 3 %만 준다.
+    시간: `correct_bdf` 프레임당 약 +1.5 s(끔 1.0 s, 켬 2.1–2.7 s).
+### 추가
+- 처리 영상 헤더(`correct_bdf`가 쓰는 모든 영상): `LINCOR`(T = 보정함, F = 안 함), `LINCAM`(쓴 카메라 ID, 정했을 때), `LINSRC`(`'CAM_ID'` = raw 헤더, `'BIASPATH'` = master bias 파일명),
+  `LINBCAM`(bias 파일명의 카메라, `CAM_ID`와 다를 때만), `LINTAB`(표 sha256, 보정했을 때만), `LINWHY`(안 한 이유, 안 했을 때만: `off`, `not 7DT`, `GAIN <값> (table: 2750)`,
+  `binning <값> (table: 1)`, `no camera ID`, `camera <id> not in table`). 이번 실행이 쓰지 않는 `LIN*` 카드가 입력 헤더에 있으면 지운다. `.info` JSON과 summary CSV 열에는 넣지 않았다.
+- 두 번 적용 방지: 입력 헤더에 `LINCOR = T`가 있으면 선형성 보정을 다시 하지 않고 기존 `LIN*` 카드를 그대로 둔다(`linearity=True`면 경고 한 줄). bias·dark·flat은 이전처럼 다시 적용된다.
+- `process_image`·`process_images(..., linearity=True)`(맨 끝; 병렬 작업 튜플도 끝), CLI `process_images --no-linearity`(`--preprocess`와 함께). summary CSV 열·종료 코드는 그대로다. `RECIPES_CONTRACT.md` 갱신.
+- `MANIFEST.in`에 표 CSV 한 줄(sdist·wheel에 포함).
+### 사용처가 확인할 것
+- 이 버전의 `--preprocess`로 만든 영상·사이드카(`.bkgmap`·`.bkgrms`·`.srcmask`·`.cat`·`.refcat`·ZP 헤더)를 보정 전 버전에서 만든 것과 섞어 비교·스택·차영상하지 않는다. `LINCOR`로 가른다(키가 없으면 0.18.0 이하 또는 아래 경로).
+- `correct_bd` + `correct_flat`(또는 `correct_bias`·`correct_dark`·`correct_flat`)을 따로 부르는 경로에는 보정이 없다. `correct_bdf`만 바뀐다.
+- `Preprocess.correct_bdf`의 기본도 켬이라, 그것을 직접 부르는 스크립트(`ezphot/analysis`의 7DT 전처리 스크립트 포함, 수정하지 않음)도 다음 실행부터 7DT 프레임을 보정한다.
+- 잡음 모형은 그대로다: 오차 맵의 포아송 항(`signal / EGAIN`)은 보정된 신호로 계산되고 r(L)을 따로 고려하지 않으므로, 어두운 화소에서 실제 분산과
+  r 수준(L 10 ADU에서 6–14 %)만큼 어긋날 수 있다. 경험적 `.bkgrms`는 영상에서 직접 재므로 이 문제가 없다. 측광 오차에 주는 크기는 재지 않았다.
+- 깊이 기준: 어두운 하늘(L 10–14 ADU) 프레임은 `UL5SKY_*`가 0.06–0.08 mag 얕아지고(10″ `UL5SKY_APER_3` 실측) 검출 수가 2–3 % 준다(위 「영향 크기」). 그래서 `qa --depth-min` 같은 깊이 기준을 쓰면
+  이런 프레임이 조금 더 걸릴 수 있다. 실제 S/N 변화는 약 3 %다(위 「영향 크기」).
+- 화소별 적용의 잔여 치우침: 함수는 평균 수준끼리의 비로 잰 것이라 잡음 섞인 화소마다 적용하면 S/N 10–30 별이 하늘 수준에 따라 0.3–1.6 mmag(±1 mmag) 밝게 나올 수 있다(모형값, 자료로 확인 안 함).
+  3.16 ADU 아래는 3.16 ADU 값 유지, 3.16–10 ADU는 r 불확실성 약 1–2 %.
+- visualize 갤러리 전처리 그림의 "raw (rebuilt)"는 처리 영상에서 raw를 거꾸로 만든다(`data × flat_norm + dark × scale + bias`). 보정된 영상에서는 진짜 raw와
+  (raw − bias − dark)(1/r − 1)만큼 어긋난다(어두운 화소의 신호 대비 수–20 %; 이번에는 그대로 둠).
+- master 선택이 카메라를 보지 않는 문제는 그대로다. `LINBCAM`이 있는 프레임은 bias·dark·flat이 다른 카메라의 master일 수 있다.
+
 ## 0.18.0 (2026-12-18)
 기본 설정의 레시피(process_images·stack·target_photometry·qa·visualize, `--psf` 없는 forced_photometry, dia)와 baseline 결과는 바뀌지 않는다:
 `forced_photometry_psf`는 기본 꺼짐이고 dia는 그 섹션을 넘기지 않는다. `PSFPhotometry.build_epsf`를 직접 부르거나, `psf_photometry`를 `psf=None`으로 부르거나
