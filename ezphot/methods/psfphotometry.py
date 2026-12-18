@@ -421,7 +421,7 @@ class PSFPhotometry:
         header seeing. The image and its files are only read.
 
         model 'grid' (default): per tile, up to max_stars stars of the tile in a random order (fixed seed); the
-        median of >= min_stars cut-outs, with negative wings beyond 2 FWHM and everything beyond R set to 0,
+        median of >= min_stars cut-outs, with everything beyond R set to 0 (negative pixels within R are kept),
         normalised to sum 1; with fewer, the tile is moffat_psf(FWHM, R, beta) and a warning is printed.
         model 'poly' (PSFEx/Piff-like pixel basis): up to max_stars_total stars of the whole image in a random order
         (fixed seed); every pixel of the cut-outs is a polynomial of total order poly_order in the star position
@@ -613,8 +613,7 @@ class PSFPhotometry:
             return (cut / s, noise / s, s, d if recenter_iter else None, cx, cy, noise) if s > 0 else None
 
         def finish(p):
-            """Negative wings beyond 2 FWHM and everything beyond R set to 0, normalised to sum 1."""
-            p[(rr_psf > 2 * fwhm) & (p < 0)] = 0
+            """Everything beyond R set to 0 (negative pixels within R are kept), normalised to sum 1."""
             p[rr_psf > R] = 0
             return p / p.sum()
 
