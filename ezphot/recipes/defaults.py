@@ -8,7 +8,7 @@ CIRCULARMASK = dict(radius_arcsec=150)
 
 INVALIDMASK = dict(threshold_invalid_connection=5.0, verbose=False, visualize=False, save=True, save_fig=False)
 
-SOURCEMASK = dict(sigma=5.0, mask_radius_factor=3, saturation_level=50000,
+SOURCEMASK = dict(sigma=5.0, mask_radius_factor=3, saturation_level=50000, mask_trails=True,
                   verbose=False, visualize=False, save=True, save_fig=True)
 
 BKGMAP = dict(is_2D_bkg=True, box_size=128, filter_size=3,

@@ -4,7 +4,7 @@ stack: per-night stacks of process_images outputs, then the process_images chain
 
     process_images summary (success rows) -> divide_images (filter, observatory, obsdate +-0.5 d)
     -> prepare_stack (ZP_APER_3 scaling, LANCZOS3 reproject) -> stack (median, extrema clip)
-    -> invalidmask -> (circular mask @ target) -> sourcemask -> bkgmap -> photometry_sex
+    -> invalidmask -> (circular mask @ target) -> sourcemask (no trail search by default) -> bkgmap -> photometry_sex
     -> photometric_calibration (2-pass, see process_images). No platesolve; the bkgrms propagated
     by the stacker is kept (as bridge stacked_process does). Groups of one image are not stacked.
     While it runs, <out>.progress.json next to the summary counts the finished stacks (read by recipes.status).
@@ -39,6 +39,8 @@ def _split_config(overrides: dict = None):
     """Stack sections (with defaults) and the rest, which goes to process_image."""
     overrides = dict(overrides or {})
     cfg = {k: dict(getattr(D, k.upper()), **overrides.pop(k, {})) for k in STACK_CONFIG_KEYS}
+    # No satellite-trail search on stacks unless the config asks for it (the trail finder was tested on single frames only)
+    overrides['sourcemask'] = {'mask_trails': False, **overrides.get('sourcemask', {})}
     return cfg, overrides
 
 

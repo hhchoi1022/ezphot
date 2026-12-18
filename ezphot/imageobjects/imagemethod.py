@@ -330,7 +330,8 @@ class ImageMethod:
                              save: bool = False,
                              verbose: bool = True,
                              visualize: bool = True,
-                             save_fig: bool = False
+                             save_fig: bool = False,
+                             mask_trails: bool = True
                              ):
         """ 
         Calculate the source mask for this ScienceImage.
@@ -355,6 +356,8 @@ class ImageMethod:
             If True, visualize the source mask.
         save_fig : bool
             If True, save the figure of the source mask.
+        mask_trails : bool
+            If True, also mask satellite trails (OR-ed into the source mask; header NTRAIL). See `MaskGenerator.mask_sources`.
             
         Returns
         -------
@@ -374,7 +377,8 @@ class ImageMethod:
             save = save,
             verbose = verbose,
             visualize = visualize,
-            save_fig = save_fig
+            save_fig = save_fig,
+            mask_trails = mask_trails
             )
         return target_sourcemask
 

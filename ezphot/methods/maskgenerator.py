@@ -161,6 +161,7 @@ class MaskGenerator():
                      verbose: bool = True,
                      visualize: bool = True,
                      save_fig: bool = False,
+                     mask_trails: bool = True,
                      ): 
         """
         Generate source mask.
@@ -185,6 +186,11 @@ class MaskGenerator():
             Whether to visualize the source mask.
         save_fig : bool, optional
             Whether to save the source mask as a figure.
+        mask_trails : bool, optional
+            Whether to also mask satellite trails found by `ezphot.methods.trailfinder.find_trails` (default parameters)
+            on the same image: their bands are OR-ed into the mask after the source detection, which does not use them.
+            Header NTRAIL = number of trails found; no NTRAIL when False or when the search fails (one warning, the
+            mask is made without trails).
             
         Returns
         -------
@@ -228,12 +234,34 @@ class MaskGenerator():
                 segment_img = SegmentationImage(lut[labels])
         del labels
         
+        # Satellite trails on the same image, OR-ed into the mask below (the threshold and the source detection above
+        # do not use them). n_trail None = not searched or the search failed: no NTRAIL in the header.
+        trail_mask, n_trail = None, None
+        if mask_trails:
+            try:
+                # Imported here: numba sets up the kernel cache on import (no writable cache location -> this warning)
+                from ezphot.methods.trailfinder import find_trails
+                trail_mask, trails, _ = find_trails(image_data)
+                n_trail = len(trails)
+            except Exception as e:
+                msg = ' '.join(str(e).split())   # one line (OpenCV messages contain newlines)
+                print(f"[WARNING] {target_img.path.name}: trail search failed ({type(e).__name__}: {msg}): continuing without trail mask")
+            else:
+                self.helper.print(f"{n_trail} satellite trails found.", verbose)
+        # NTRAIL in the image header (= the mask header below): the count when searched, else drop one left by an earlier run
+        hdr = target_img.header
+        if hdr is not None:
+            if n_trail is not None:
+                hdr['NTRAIL'] = n_trail
+            elif 'NTRAIL' in hdr:
+                del hdr['NTRAIL']
+
+        new_mask = np.zeros(image_data.shape, dtype=bool)
         if segment_img:
             S = SourceCatalog(image_data, segment_img)
             # Only the columns used below (the default table also computes kron/moment columns: seconds per image)
             centroid_columns = ['x_centroid', 'y_centroid'] if hasattr(type(S), 'x_centroid') else ['xcentroid', 'ycentroid'] # DEPENDING ON THE VERSION OF PHOTUTILS
             props = S.to_table(columns = ['area', 'max_value'] + centroid_columns)
-            new_mask = np.zeros(image_data.shape, dtype=bool)
             
             # Split props into saturated and non-saturated sources
             non_sat_rows = props[props['max_value'] <= saturation_level]
@@ -263,6 +291,9 @@ class MaskGenerator():
                 rr, cc = disk((y, x), saturated_radius, shape=image_data.shape)
                 new_mask[rr, cc] = True
 
+        if segment_img or trail_mask is not None:
+            if trail_mask is not None:
+                new_mask |= trail_mask
             mask_previous = target_mask.data
             target_mask.combine_mask(new_mask, 'or')
             target_mask.header = target_img.header
@@ -286,7 +317,7 @@ class MaskGenerator():
                 update_header_kwargs['MASKATMP'] = int(target_mask.info.MASKATMP) + 1
             target_mask.header.update(update_header_kwargs)
                 
-            self.helper.print(f"{segment_img.nlabels} sources masked.", verbose)
+            self.helper.print(f"{segment_img.nlabels if segment_img else 0} sources masked.", verbose)
             
             # Save mask
             if save:

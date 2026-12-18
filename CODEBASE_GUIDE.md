@@ -290,7 +290,8 @@ Master discovery depends on the configured directory hierarchy and image metadat
 `MaskGenerator` provides:
 
 - invalid-pixel masking for NaNs and large connected zero regions;
-- source masks built from photutils segmentation;
+- source masks built from photutils segmentation, with satellite-trail bands from
+  `methods/trailfinder.py` (`find_trails`, Radon transform; not exported) OR-ed in by default (`mask_trails`);
 - circular masks in pixel or sky coordinates;
 - cosmic-ray masks through `astroscrappy`.
 
