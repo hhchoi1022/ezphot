@@ -384,14 +384,13 @@ class ImageMethod:
                       is_2D_bkg: bool = True,
                       box_size: int = 64,
                       filter_size: int = 3,
-                      correct_global_offset: bool = True,
                       save: bool = False,
                       verbose: bool = True,
                       visualize: bool = True,
                       save_fig: bool = False):
         """
         Calculate the background map for this ScienceImage.
-        The background map is a map of the background level of the image: per-mesh 5-sigma-clipped mean
+        The background map is a map of the background level of the image: per-mesh 10-sigma-clipped mean
         (photutils), not the SExtractor mode.
         If save is True, the background map is saved. Then, you can load the background map with `self.bkgmap`.
         
@@ -407,8 +406,6 @@ class ImageMethod:
             The box size for the background estimation.
         filter_size : int
             The filter size for the background estimation.
-        correct_global_offset : bool
-            If True, correct the global offset of the background map.
         save : bool
             If True, save the background map.
         verbose : bool
@@ -433,8 +430,7 @@ class ImageMethod:
             box_size = box_size,
             filter_size = filter_size,
             bkg_estimator = 'mean',
-            sigma = 5.0,
-            correct_global_offset = correct_global_offset,
+            sigma = 10.0,
             save = save,
             verbose = verbose,
             visualize = visualize,

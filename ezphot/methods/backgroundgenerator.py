@@ -7,8 +7,6 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from typing import Union, Optional
 from pathlib import Path
-from astropy.stats import SigmaClippedStats
-from astropy.stats.nanfunctions import nanmean as astropy_nanmean
 from typing import Optional
 
 import numpy as np
@@ -19,8 +17,8 @@ from astropy.stats import SigmaClip
 from ezphot.imageobjects import Mask, Background, ScienceImage, ReferenceImage
 from ezphot.helper import Helper
 
-# Last estimate_with_photutils result (key, Background2D, global offset, map before the offset, background_rms
-# prefetch), reused once by an identical call
+# Last estimate_with_photutils result (key, Background2D, copy of the map before the invalid-pixel NaNs,
+# background_rms prefetch), reused once by an identical call
 _PHOTUTILS_BKG_CACHE = None
 # Background2D.background_rms started in a thread by estimate_with_photutils: (pid, Background2D handed out, Future)
 _PHOTUTILS_RMS_PREFETCH = None
@@ -96,7 +94,6 @@ class BackgroundGenerator:
                           is_2D_bkg: bool = True,
                           box_size: int = 32,
                           filter_size: int = 3,
-                          correct_global_offset: bool = True,
   
                           # Others
                           save: bool = False,
@@ -183,16 +180,6 @@ class BackgroundGenerator:
         if target_ivpmask is not None:
             bkg_map[target_ivpmask.data.astype(bool)] = np.nan
             
-            
-        if correct_global_offset:
-            global_offset, global_offset_std = self._estimate_global_offset(image_data - bkg_map,
-                                                                            mask = mask_to_use, 
-                                                                            sigma_clip = True,
-                                                                            sigma = 5.0, 
-                                                                            maxiters = 5,
-                                                                            use = "mean")
-            bkg_map += global_offset
-        
         target_bkg = Background(target_img.savepath.bkgpath, load=False)
         target_bkg.data = bkg_map
         target_bkg.header = target_img.header
@@ -239,9 +226,8 @@ class BackgroundGenerator:
                                 box_size: int = 128,
                                 filter_size: int = 3,
                                 bkg_estimator: str = 'sextractor', # 'mean', 'median', 'sextractor'
-                                sigma: float = 5.0,
+                                sigma: float = 10.0,
                                 target_ivpmask: Optional[Mask] = None,
-                                correct_global_offset: bool = False,
                                 
                                 # Others
                                 save: bool = False,
@@ -250,7 +236,7 @@ class BackgroundGenerator:
                                 save_fig: bool = False):     
         """
         Estimate the background of an astronomical image using photutils.
-        scienceimage.calculate_bkg() uses this with bkg_estimator='mean', sigma=5: flat-fielded counts sit on a
+        scienceimage.calculate_bkg() uses this with bkg_estimator='mean', sigma=10: flat-fielded counts sit on a
         ~1 ADU comb, so mode/median estimators step by ~1 ADU along the flat contours; the clipped mean does not.
         
         Parameters
@@ -268,12 +254,12 @@ class BackgroundGenerator:
         bkg_estimator : str, optional
             The background estimator to use.
         sigma : float, optional
-            Sigma-clipping threshold per box. 5 keeps the positive photon-noise tail of low-count sky, so 'mean'
-            gives the sky mean that aperture sums need; 3 cuts that tail and biases 'mean' low.
+            Sigma-clipping threshold per box, used for both the background ('mean') and the rms. On low-count
+            sky the photon-noise tail is already kept at 5; 7DT frames also have many noisy pixels (a wide
+            positive tail) that 5 cuts, biasing 'mean' low; 10 keeps it, so 'mean' gives the sky mean that
+            aperture sums need (user decision from 7DT bias histograms, 2026-12-03).
         target_ivpmask : Mask, optional
             The invalid pixel mask; excluded from the estimation and set to NaN in the map.
-        correct_global_offset : bool, optional
-            Whether to add the sigma-clipped mean of the residual (image - map) over unmasked pixels.
         save : bool, optional
             Whether to save the background image.
         verbose : bool, optional
@@ -318,18 +304,18 @@ class BackgroundGenerator:
         bkgestimator = bkg_estimator_dict[bkg_estimator.lower()]
 
         self.helper.print('Estimating 2D background...', verbose)
-        # Background2D, its map and the global offset are pure functions of (pixels, mask, settings). When the previous
+        # Background2D and its map are pure functions of (pixels, mask, settings). When the previous
         # call had exactly these (calculate_bkg then calculate_bkgrms on one image), reuse them once; everything
         # below (map, header, save, figure) runs as before. The entry is popped here and stores a deep copy.
         global _PHOTUTILS_BKG_CACHE, _PHOTUTILS_RMS_PREFETCH
         cache_key = (image_data.shape, _array_digest(image_data), _array_digest(mask_to_use),
-                     repr((box_size, filter_size, bkg_estimator.lower(), sigma, is_2D_bkg, correct_global_offset)))
+                     repr((box_size, filter_size, bkg_estimator.lower(), sigma, is_2D_bkg)))
         cached, _PHOTUTILS_BKG_CACHE = _PHOTUTILS_BKG_CACHE, None
         is_cached = cached is not None and cached[0] == cache_key
         prefetch = None   # (pid, Future of bkg.background_rms)
         if is_cached:
             bkg = cached[1]
-            prefetch = cached[4]
+            prefetch = cached[3]
         else:
             bkg = Background2D(image_data,
                                box_size = (box_size, box_size),
@@ -339,7 +325,7 @@ class BackgroundGenerator:
                                bkg_estimator=bkgestimator)
             if is_2D_bkg:
                 # background_rms (the zoom calculate_bkgrms / calculate_errormap_from_image takes, via _background_rms)
-                # in a thread, overlapping the background zoom and global offset below. Both lazy meshes are built
+                # in a thread, overlapping the background zoom below. Both lazy meshes are built
                 # here first, so afterwards the two threads only read the object.
                 _ = (bkg.background_mesh, bkg.background_rms_mesh)
                 try:
@@ -348,29 +334,18 @@ class BackgroundGenerator:
                     prefetch = None   # no thread (e.g. interpreter shutting down): background_rms computed when asked
         _PHOTUTILS_RMS_PREFETCH = None if prefetch is None else (prefetch[0], bkg, prefetch[1])
         if is_cached:
-            bkg_map = cached[3]   # the map below before the offset (Background2D.background re-interpolates per access)
+            bkg_map = cached[2]   # the map below before the NaNs (Background2D.background re-interpolates per access)
         elif is_2D_bkg:
             bkg_map = bkg.background.astype(np.float32)
         else:
             bkg_val = np.mean(bkg.background)
             bkg_map = np.full_like(image_data, bkg_val, dtype=image_data.dtype)
+        # a copy: bkg_map gets NaNs below and is handed out in target_bkg (callers may change it in place)
         bkg_map_raw = None if is_cached else bkg_map.copy()
 
-        global_offset = None
-        if correct_global_offset:
-            if is_cached:
-                global_offset = cached[2]
-            else:
-                global_offset, global_offset_std = self._estimate_global_offset(image_data - bkg_map,
-                                                                                mask = mask_to_use,
-                                                                                sigma_clip = True,
-                                                                                sigma = sigma,
-                                                                                maxiters = 5,
-                                                                                use = "mean")
-            bkg_map += global_offset
         if not is_cached:
             try:
-                _PHOTUTILS_BKG_CACHE = (cache_key, copy.deepcopy(bkg), global_offset, bkg_map_raw, prefetch)
+                _PHOTUTILS_BKG_CACHE = (cache_key, copy.deepcopy(bkg), bkg_map_raw, prefetch)
             except Exception:
                 _PHOTUTILS_BKG_CACHE = None   # copy failed: no reuse, this call's result is unaffected
 
@@ -573,52 +548,3 @@ class BackgroundGenerator:
             plt.show()
         
         plt.close(fig)
-
-    def _estimate_global_offset(self,
-                                img_sub: np.ndarray,
-                                mask: Optional[np.ndarray] = None,
-                                sigma_clip: bool = False,
-                                sigma: float = 5.0,
-                                maxiters: int = 5,
-                                use: str = "mean"):
-        """
-        Estimate residual global background offset.
-
-        Parameters
-        ----------
-        sigma_clip : bool
-            If True, use sigma-clipped statistics (the returned std is then NaN).
-            If False, use simple mean/median (fast).
-        use : str
-            'mean' or 'median'
-        """
-
-        data = np.asarray(img_sub, dtype=np.float64)
-
-        # --- select sky pixels ---
-        if mask is not None:
-            sky = data[np.isfinite(data) & (~mask.astype(bool))]
-        else:
-            sky = data[np.isfinite(data)]
-
-        if sky.size < 1000:
-            # safety fallback
-            sky = data[np.isfinite(data)]
-
-        # --- compute offset ---
-        if sigma_clip:
-            # sigma_clipped_stats would also take the other centre and the std; std is NaN here (no caller uses it)
-            if use == "median" or sky.size == 0:
-                stats = SigmaClippedStats(sky, sigma=sigma, maxiters=maxiters)
-                offset = stats.median() if use == "median" else stats.mean()
-            else:
-                # the same clip (median/std centre and width, sigma, maxiters) through astropy's C path (axis given,
-                # ~2x faster) and the same nanmean that SigmaClippedStats.mean() takes
-                clipped = SigmaClip(sigma=sigma, maxiters=maxiters)(sky[None, :], axis=1, masked=False)
-                offset = astropy_nanmean(clipped[0])
-            std = np.nan
-        else:
-            offset = np.median(sky) if use == "median" else np.mean(sky)
-            std = np.std(sky)
-
-        return float(offset), float(std)

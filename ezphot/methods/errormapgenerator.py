@@ -358,7 +358,7 @@ class ErrormapGenerator:
         bkg : photutils.background.Background2D
             The background image instance from photutils.
         """
-        # 5-sigma-clipped per-mesh std (the 3-sigma clip of sep.rms() is ~4-5% low)
+        # 10-sigma-clipped per-mesh std, the same Background2D as calculate_bkg (the 3-sigma clip of sep.rms() is ~4-5% low)
         target_bkg, bkg = self.backgroundgenerator.estimate_with_photutils(
             target_img = target_img,
             target_mask = target_srcmask,
@@ -366,8 +366,7 @@ class ErrormapGenerator:
             box_size = box_size,
             filter_size = filter_size,
             bkg_estimator = 'mean',
-            sigma = 5.0,
-            correct_global_offset = True,
+            sigma = 10.0,
             save = False,
             verbose = verbose,
             visualize = False,

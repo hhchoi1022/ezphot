@@ -11,7 +11,7 @@ INVALIDMASK = dict(threshold_invalid_connection=5.0, verbose=False, visualize=Fa
 SOURCEMASK = dict(sigma=5.0, mask_radius_factor=3, saturation_level=50000,
                   verbose=False, visualize=False, save=True, save_fig=True)
 
-BKGMAP = dict(is_2D_bkg=True, box_size=128, filter_size=3, correct_global_offset=True,
+BKGMAP = dict(is_2D_bkg=True, box_size=128, filter_size=3,
               verbose=False, visualize=False, save=True, save_fig=True)
 
 BKGRMS = dict(box_size=128, filter_size=3, verbose=False, visualize=False, save=True, save_fig=True)

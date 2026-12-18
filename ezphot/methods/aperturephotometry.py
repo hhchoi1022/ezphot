@@ -318,7 +318,7 @@ class AperturePhotometry:
                 if str(back_type).strip().upper() != 'MANUAL':
                     print(f"[CRITICAL] sex_photometry {target_img.path.name}: target_bkg is None, so SExtractor's internal background (BACK_TYPE {back_type}) is used; "
                           "it is a mode-type estimate (~2.5*median - 1.5*mean) that under-subtracts a photon-skewed sky and makes faint sources too bright (bias grows with aperture area).\n"
-                          "[CRITICAL] Pass target_bkg (e.g. ImageMethod.calculate_bkg, 5-sigma-clipped mean) or sex_params BACK_TYPE MANUAL; "
+                          "[CRITICAL] Pass target_bkg (e.g. ImageMethod.calculate_bkg, 10-sigma-clipped mean) or sex_params BACK_TYPE MANUAL; "
                           "on a background-subtracted/difference image (sky ~0, symmetric noise) the effect is small.")
             
             # Background RMS

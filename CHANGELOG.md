@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.16.0 (2026-12-03)
+사용처가 확인할 것: `correct_global_offset`을 넘기는 호출과 설정(레시피 config `bkgmap` 섹션 포함)은 이제 `TypeError`로 실패한다 — 인자를 빼면 된다.
+배경 맵 `.bkgmap`·`.bkgrms`(Background2D 메시 sigma clip 5σ → 10σ, 전역 오프셋 없음)와 그 맵을 쓰는 검출·측광·ZP·오차가 바뀐다. 0.15.0 이하가 만든 배경 사이드카·카탈로그와 섞지 않는다.
+### 파괴적
+- `ImageMethod.calculate_bkg`, `BackgroundGenerator.estimate_with_photutils`, `BackgroundGenerator.estimate_with_sep`: 인자 `correct_global_offset`을 지웠다
+  (이전 기본값: `calculate_bkg` True, `estimate_with_sep` True, `estimate_with_photutils` False). 넘기면 `TypeError: … unexpected keyword argument 'correct_global_offset'`.
+  마이그레이션: 인자를 뺀다. 전역 오프셋 보정(소스·invalid 마스크 밖 픽셀에서 영상 − 맵의 5σ 클립 평균 상수 하나를 맵에 더하던 것)은 어떤 옵션으로도 남아 있지 않다.
+  deprecation 없이 지운 이유: 보정 자체를 없애기로 했으므로, 인자를 남겨 두면 `True`가 아무 효과 없이 받아들여져 사용처가 보정이 계속된다고 오해할 수 있다.
+- `recipes.defaults.BKGMAP`: `correct_global_offset` 키를 지웠다. 레시피 config의 `bkgmap` 섹션에 이 키를 넣으면 process_images·stack 등에서 그 영상이 `step='bkgmap'` 실패 행이 된다.
+  설정 파일에서 키를 지운다.
+- 비공개 `BackgroundGenerator._estimate_global_offset`도 지웠다. `ezphot/analysis/`의 옛 분석 스크립트(기록용, 고치지 않음)는 `correct_global_offset`을 넘기므로 지금 버전에서 돌리면 실패한다.
+### 수치 변경
+- `ImageMethod.calculate_bkg`·`calculate_bkgrms`·`calculate_sourcerms`(`ErrormapGenerator.calculate_errormap_from_image`; process_images·stack·forced_photometry와
+  `AperturePhotometry`·`PSFPhotometry`가 오차 맵이 없을 때 만드는 bkgrms 포함): photutils Background2D 메시 sigma clip 5σ → 10σ(`maxiters=10` 그대로).
+  같은 clip이 메시 평균(`MeanBackground`)과 rms(`StdBackgroundRMS`)에 함께 쓰이므로 `.bkgmap`과 `.bkgrms`가 모두 바뀐다.
+  이유: 7DT 영상에는 노이즈가 큰 픽셀이 많아 픽셀값 분포에 양의 쪽(한쪽) 꼬리가 있고, 5σ clip은 그 꼬리를 잘라 메시 평균(배경)을 낮게 만든다
+  (사용자가 7DT BIAS 영상의 픽셀값 히스토그램을 보고 내린 결정, 2026-12-03). 0.15.0 코드(같은 소스 마스크, 오프셋 없음)에서 σ10 맵과 σ5 맵 차이의 픽셀 중앙값이
+  T05785 29장(하늘이 밝은 7DT02 m475 3장 제외, 그 3장은 +0.000…+0.001 ADU) +0.017…+0.048 ADU, 7DT-GC 8장 +0.012…+0.053 ADU였고, 이 차이의 일부는 bias 꼬리가 아니라 마스크 밖 별 wing일 수 있으나 이번 자료로는 나누지 못했다.
+  `BackgroundGenerator.estimate_with_photutils`를 직접 부를 때의 기본 `sigma`도 5.0 → 10.0(기본 `bkg_estimator='sextractor'`는 그대로).
+  소스 마스크 검출 문턱(`recipes.defaults.SOURCEMASK` `sigma=5`)과 forced 고리 배경(5σ 클립)은 그대로다.
+- `ImageMethod.calculate_bkg`(기본이 보정 켬)와 `calculate_sourcerms`: 전역 오프셋을 더하지 않는다(위 「파괴적」). 맵 전체가 그 상수만큼 움직이던 것이 없어진다.
+  `calculate_bkgrms`의 rms 맵은 오프셋과 무관했고 위 10σ만 반영된다. `BackgroundGenerator.estimate_with_sep`도 기본으로 더하던 오프셋이 없어져 SEP 맵 그대로다.
+- 하류: `.bkgmap`을 빼는 측광(SExtractor `MANUAL` 배경, `FLUX_*`·`MAG_*`, 포화 문턱 `saturation_level − BKGVALU`, 잔차 배경 `SKYVAL`)과
+  `.bkgrms`를 weight로 쓰는 검출(문턱, 검출 수)·`FLUXERR_*`·`MAGERR_*`, 그에 따른 기준성 선택·ZP·`n_ref`, 빈 구멍 깊이(`NOISE_RATIO_*`·`UL*SKY_*`),
+  스택(입력 `.bkgmap`·`.bkgrms`와 코애드 배경), forced 차영상의 bkgrms가 따라 바뀔 수 있다.
+  영향 크기(0.15.0과 같은 입력을 두 버전으로 처리해 비교; 7DT T05785 2024-10-30 단일 프레임 32장(7DT02·03·04·05·07·08),
+  T10796 2025-10-24 21장(유닛 11, 필터 19), T05785 7DT03 m500 N=3 median 스택 1장, forced 4개 위치 × (3장 + 코애드); 10″ = `*_APER_3`):
+  `.bkgmap` 평균 +0.006…+0.042 ADU(중앙값 T05785 29장 +0.019, T10796 21장 +0.029) — 위 10σ 몫(T05785 +0.017…+0.048)에서 없어진 오프셋
+  (+0.001…+0.013)을 뺀 값. 하늘이 밝고 기울기가 큰 7DT02 m475 3장(하늘 약 520 ADU)은 −0.40…−0.46 ADU로 거의 전부 오프셋 제거 몫이고
+  (10σ 몫 +0.001 이하), 이 3장은 0.15.0과 마찬가지로 기준성 0개로 photcal에 실패한다.
+  `.bkgrms` ×1.013…×1.103(중앙값 T05785 ×1.041, T10796 ×1.051), 하늘이 어두운 프레임일수록 크다(m400 하늘 4 ADU ×1.10, 하늘 34–46 ADU ×1.01–1.02).
+  10″ 개구 플럭스 −1.9…−12.8 ADU(하늘 잡음의 0.7–9%, 7DT02 m475는 +123…+142 ADU). 매칭 소스 `MAG_APER_3` 중앙값: 14 mag보다 밝으면 +0.0001 이하,
+  18–19 mag +0.002…+0.005, 19 mag 이상 +0.003…+0.011(어두워짐). `MAGERR_*` 밝은 별 그대로, 18 mag 이상 ×1.02…×1.05. 검출 수 ×0.92…×0.99
+  (중앙값 T05785 ×0.978, T10796 ×0.964; 위 `.bkgrms`와 검출 수 범위는 7DT02 m475 3장 제외: `.bkgrms` ×1.000, 검출 ×0.99…×1.005). `ZP_APER_3` 50장 중 45장 |Δ| ≤ 0.001 mag(중앙값 −0.0001…−0.0002); 기준성이 적거나 산포가 큰
+  프레임은 별 선택이 바뀌어 −0.0071(7DT12 m850, n_ref 31→30, ZPERR 0.037→0.030), −0.0028, +0.0026. `n_ref` −2…+3, `SKYSIG`·`NOISE_RATIO_APER_3`
+  ±0.3% 안, process_images `UL5SKY_APER_3`(빈 구멍) −0.003…+0.003 mag(ZP가 움직인 프레임은 그만큼), `SEEING` −0.08…+0.04″(중앙값 0).
+  스택: ZP −0.0001, `UL5SKY_APER_3` −0.003, 매칭 소스 `MAG_APER_3` +0.0007 이하(코애드 배경이 입력 배경 변화를 흡수하고 코애드 `.bkgrms` 수준은 그대로).
+  forced_photometry(`calibrate='header'`, 새 사이드카): 13.6·16.6 mag 별 |Δ| ≤ 0.001(3장 + 코애드), 18.2 mag 별 단일 프레임 +0.004…+0.005 mag
+  (MAGERR ×1.035)·코애드 +0.0002 mag(MAGERR 그대로), 빈 하늘 위치 플럭스 −10…−16 ADU(단일 프레임), 코애드 약 −3 ADU; forced `UL5SKY_APER_3`(bkgrms 잡음 모형)은 단일 프레임에서 0.042…0.049 mag 얕아지고 코애드는 ±0.003 안.
+  0.15.0 사이드카가 있는 영상의 forced 결과는 0.15.0과 바이트 단위로 같다(위 3장 + 코애드).
+  측정하지 않은 것: 밀집 필드. 7DT-GC 8장은 0.15.0 코드로 배경 맵만 쟀고(10σ 몫은 위, 없어지는 오프셋 +0.14…+3.5 ADU로
+  보통 필드보다 배경이 훨씬 크게 낮아진다) 그 필드의 플럭스·ZP·검출 영향은 재지 않았다. DIA(sub_) forced, PSF forced, 0.15.0 사이드카로 하는 stack도 재지 않았다.
+- 기존 아카이브의 배경 사이드카(`.bkgmap`·`.bkgrms`, 5σ + 오프셋)는 다시 계산하기 전까지 이전 값이다. 사이드카를 읽어 쓰는 경로(forced_photometry 개구 측광,
+  photcal이 `target_bkg=None`일 때 읽는 `.bkgmap`, stack 입력)는 0.15.0 이하에서 만든 사이드카면 이전 값을 쓴다. 새 처리와 옛 처리를 섞은 광도곡선에는 계단이 생길 수 있다.
+- `estimate_with_photutils`의 직전 결과 재사용(calculate_bkg 다음 calculate_bkgrms)은 그대로다. 재사용 키에서 오프셋 항목만 빠졌다.
+
 ## 0.15.0 (2026-11-30)
 사용처가 확인할 것: forced_photometry 요약에서 한 영상의 타겟 행들이 이제 `success`·`step`·`error`가 다를 수 있다(영상 밖 타겟만 `step='position'`).
 영상 밖 타겟이 섞인 실행의 종료 코드는 1이다(전에는 위치가 유한하면 0). `.circ.cat`·`.psf.cat`에는 잰 타겟만 들어간다.
