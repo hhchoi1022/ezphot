@@ -204,8 +204,9 @@ science image and `register()`/`deregister()` support for the reference summary
 table under `REFDATA_DIR`.
 
 `CalibrationImage` represents bias, dark, and flat exposures. `MasterImage`
-represents combined calibration products and maintains a summary table under
-`CALIBDATA_MASTERDIR`.
+represents combined calibration products. Masters used for correction are chosen
+from the master map JSON (`CALIBDATA_MASTERMAP`, `methods/mastermap.py`), not from
+a summary table; ezphot neither reads nor writes `CALIBDATA_MASTERDIR/summary.ascii_fixed_width`.
 
 Default save layouts are:
 
@@ -284,7 +285,21 @@ Because multiprocessing workers reconstruct or inspect image objects, code using
 `Preprocess` locates master frames, creates master bias/dark/flat products, and
 applies bias, dark, flat, bias+dark, or full BDF correction. The implementations
 use `ccdproc`, propagate relevant headers and status, and return new image objects.
-Master discovery depends on the configured directory hierarchy and image metadata.
+Masters that are not passed directly come from the master map (`methods/mastermap.py`):
+a JSON table (path: config `CALIBDATA_MASTERMAP` or `master_map=`; nothing is used
+in its place when the key is missing, and new configs and the `calibdata.config`
+rewritten at telescope registration get this server's production map path) that
+assigns each 7DT unit and night one bias, one 100 s dark and one flat per filter,
+and lists excluded and waiting intervals (format `master_selection v1`, checked on
+read). `lookup` is a pure function of the header values (TELESCOP, DATE-OBS,
+FILTER, GAIN, XBINNING, CCD-TEMP, CAM_ID) that returns a status (`ok`, `excluded`,
+`waiting`, `error`; only the rules of the requested kinds apply);
+`masters_from_map` turns a non-`ok` status into `MasterMapError` before any image
+data is read and returns the masters (opened at the map's absolute `path`, read
+only) and the header cards `MMAPFILE`, `MMAPMD5`, `*DAYS`, `DARKFLAG`/`FLATFLAG`,
+`MCAMERA`. The map is re-read when its file state (inode, size, mtime_ns) changes.
+Frames outside the map (other telescopes, 7DT LOW or 2x2) need all masters passed
+directly.
 Full BDF correction (`correct_bdf`, `linearity=True` by default) also divides 7DT
 GAIN 2750 1x1 frames, between the dark subtraction and the flat division, by the
 camera's linearity function r(raw - bias) from the package table
@@ -771,8 +786,9 @@ or configuration:
 - `remove()` methods can delete the main object and connected sidecars. Inspect
   `connected_files` and the resolved save path first.
 - Several stacking/preparation paths optionally clear or remove intermediates.
-- Reference and master registration update shared summary files. Portalocker is a
+- Reference registration updates a shared summary file. Portalocker is a
   dependency, but review the exact registration path before concurrent writers.
+  (Master registration was removed in 0.20.0; the master map is only read.)
 
 ### Robustness and maintainability
 

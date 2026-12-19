@@ -1,5 +1,115 @@
 # Changelog
 
+## 0.20.0 (2026-12-19)
+파괴적 + 수치 변경. 사용처가 확인할 것:
+- master bias·dark·flat을 직접 넘기지 않는 보정은 이제 master 목록 `CALIBDATA_MASTERDIR/summary.ascii_fixed_width` 대신 **마스터 고르기 표**(JSON, 아래 「추가」)에서 master를 고른다.
+  해당 경로: `ImageMethod.correct_bdf`·`correct_bias`·`correct_dark`·`correct_flat`·`get_masterframe`, `Preprocess.get_masterframe_from_image`, `process_images --preprocess`,
+  전파 오차 맵(`calculate_bkgrms_from_propagation`·`calculate_errormap_from_propagation`), `Preprocess.generate_masterframe`이 묶음에 bias나 100 s dark가 없을 때 가져오는 기존 master.
+  ezphot은 이 summary를 더 이상 읽지도 쓰지도 않는다(파일은 지우지 않는다). 선택 옵션이 아니라 기본 동작이고, summary로 돌아가는 길은 없다.
+- 설정 키가 없으면 오류: 실제 `~/ezphot/config/common/calibdata.config`에 `CALIBDATA_MASTERMAP`가 없으면(ezphot은 config 폴더가 없을 때만 패키지 기본을 복사하므로 이 버전 전에 만든 config에는 없다)
+  표를 써야 하는 호출이 `ValueError: No master map: set CALIBDATA_MASTERMAP in <config>/common/calibdata.config or …`로 실패한다
+  (`…` = 그 호출이 받는 대안: `pass master_map=<path>`, `pass the masters (bias_image=, …)`; 오차 맵·`generate_masterframe`은 `mbias=` 등).
+  배포할 때 그 파일에 키 한 줄(표 JSON의 절대 경로)을 넣거나 `master_map=`·`--master-map`을 준다. 키가 없을 때 대신 쓰는 경로는 없다.
+  새로 만드는 config와, 망원경 등록 때 다시 쓰는 `calibdata.config`에는 이 서버의 운영 표 경로가 들어간다(아래 「추가」의 설정 키).
+  설정 파일은 프로세스마다 한 번 읽으므로(0.12.3), 키를 넣은 뒤 이미 돌고 있는 프로세스는 다시 시작해야 한다.
+  처음 쓰는 telkey를 등록하면 `calibdata.config`를 기본값으로 다시 쓰는 것은 예전과 같아서, 이 키를 다른 경로로 바꿔 두었어도 그때 운영 표 경로로 돌아간다.
+- 표에 없는 영상은 master를 직접 넘겨야만 보정된다: 표에 없는 망원경(7DT01–16 밖; 예전 summary에 master가 등록돼 있어도 쓰지 않는다), 7DT LOW(`GAIN` 0·1)와 2x2 등 `GAIN` 2750·1x1이 아닌 영상,
+  헤더 `CCD-TEMP`가 없거나 −10 ± 2 ℃ 밖인 영상, 표에 flat 목록이 없는 필터, 표의 제외 구간. 이런 영상은 `MasterMapError`(status `excluded`)로 멈춘다.
+  다만 헤더에 `DATE-OBS`가 없는 영상은 (표에 없는 망원경이어도) `MasterMapError`가 아니라 `ValueError`(`… no DATE-OBS in the header …`)로 멈춘다 — `except MasterMapError`로는 잡히지 않는다.
+  `waiting`(표가 아직 정하지 않은 구간)은 표가 갱신된 뒤 다시 처리할 대상이다. 표는 그 밤부터 7일 뒤까지의 master 가운데 가장 가까운 것을 고르므로,
+  표의 `last_master_night`에서 7일 안쪽 밤의 배정은 다음 갱신에서 바뀔 수 있다(다시 처리할지는 사용처가 정한다; 헤더 `MMAPMD5`로 어느 판인지 안다).
+- `get_masterframe` 반환 형태: `(영상, 표)` 묶음 → `MasterImage` 하나. `get_masterframe(...)[0]`과 `max_days=`를 쓰는 호출은 고쳐야 한다
+  (`[0]`은 `TypeError: 'MasterImage' object is not subscriptable`, `max_days=`는 `TypeError: … unexpected keyword argument 'max_days'`).
+  못 찾으면 `None`·`(None, None)` 대신 `MasterMapError`를 낸다 — `is None` 검사로는 더 이상 걸러지지 않는다.
+- `MasterMapError`(`ValueError`의 하위, `from ezphot.methods import MasterMapError`): 속성 `status`(`'excluded'`·`'waiting'`·`'error'`), `reasons`(표의 이유 목록), `kind`(찾지 못한 master 종류).
+  master를 골라 쓰는 호출자는 이 예외를 잡아 처리한다.
+- 표는 파일이 바뀌면 다시 읽는다(요청 단계의 "프로세스마다 한 번 읽기"와 다르다): 경로마다, 읽기 전에 잰 파일 상태(inode·크기·mtime_ns)가 바뀌면 다음 호출에서 다시 읽는다.
+  그래서 오래 도는 프로세스도 다시 시작하지 않고 갱신된 표를 쓰고, 한 실행 도중 표가 바뀌면 앞뒤 영상이 다른 판으로 처리될 수 있다(영상마다 헤더 `MMAPMD5`로 가른다).
+- 고르는 master가 바뀐다(아래 「수치 변경」). 0.19.0 이하로 처리한 영상과 비교·스택할 때는 헤더 `BIASPATH`·`DARKPATH`·`FLATPATH`로 같은 master인지 확인한다.
+- 전파 오차 맵은 master를 넘기지 않으면 처리 영상 헤더의 `BIASPATH`·`DARKPATH`·`FLATPATH`가 아니라 계산할 때의 표가 고른 master를 쓴다(예전 summary 검색도 헤더를 보지 않았다).
+  표의 배정이 바뀐 뒤 계산하면 보정에 쓴 master와 다를 수 있다.
+- `ezphot/analysis/`의 분석 스크립트(기록용, 고치지 않음) 다수가 `get_masterframe_from_image(…, max_days=…)[0]`이나 `MasterImage.register()`를 써서 이 버전에서 실패한다.
+  `docs/example`의 노트북 예제도 옛 호출이다.
+### 파괴적
+- `ImageMethod.get_masterframe(imagetyp, *, master_map=None)`: 인자 `max_days`·`dark_exptime_fallback` 삭제(넘기면 `TypeError`; 위치 인자로 넘겨도 `TypeError`). 반환 `MasterImage` 하나(이전 `(MasterImage 또는 None, Table 또는 None)`),
+  표의 상태가 `ok`가 아니면 `MasterMapError`. `imagetyp`은 BIAS·DARK·FLAT(대소문자 무관).
+- `Preprocess.get_masterframe_from_image(target_img, imagetyp='BIAS', *, master_map=None)`: 인자 `max_days`·`**kwargs` 삭제(`get_masterframe_from_image(img, 'BIAS', 30)`처럼 위치로 넘겨도 `TypeError`). 반환·예외는 위와 같다.
+- `Preprocess.get_masterframe(observatory, telkey, telname, imagetyp, obsdate, exptime, filter_, max_days, verbose, dark_exptime_fallback)` 삭제(summary 검색 자체), 인스턴스 속성 `_cached_masterframe_tbl`도.
+- `ImageMethod.correct_bdf(bias_image=None, dark_image=None, flat_image=None, save=False, verbose=True, *, linearity=True, master_map=None)`:
+  인자 `dark_exptime_fallback`·`master_max_days` 삭제(넘기면 `TypeError`). `linearity`와 새 `master_map`은 키워드 전용이라, 6번째 이후를 위치로 넘기면
+  (이전 `dark_exptime_fallback` 자리) 다른 인자에 묶이지 않고 `TypeError`가 난다. 0.19.0에서 `linearity`를 위치로 넘기려면 없앤 인자도 위치로 넘겨야 했으므로 따로 깨지는 호출은 없다.
+- `recipes.process_image(…, clear=True, bkgrms=None, *, linearity=True, master_map=None)`·`process_images(…, verbose=True, *, linearity=True, master_map=None)`:
+  인자 `dark_exptime_fallback`·`master_max_days` 삭제(넘기면 `TypeError`), 새 `master_map`. `linearity`·`master_map`은 키워드 전용이라 옛 자리
+  (`process_image` 10번째, `process_images` 11번째 이후)에 위치로 넘기면 `TypeError`.
+  CLI `--dark-fallback`·`--master-max-days` 삭제(넘기면 argparse 오류, 종료 코드 2).
+- `MasterImage.register()`·`deregister()` 삭제(summary 쓰기). 표는 이 패키지가 만들지 않으므로 대신할 메서드는 없다.
+- master가 없을 때의 오류: `correct_bdf`의 `AttributeError: 'NoneType' object has no attribute 'data'`(또는 `ValueError: … Required … frame is missing.`),
+  `correct_bias`·`correct_dark`·`correct_flat`의 묶음 관련 오류, 오차 맵의 `ValueError: … required calibration frames are missing.`가 모두 `MasterMapError`가 된다.
+- deprecation 없이 지운 이유: summary를 버리기로 했으므로, 인자를 남기면 받아들여지기만 하고 효과가 없어 기간 검색이 계속된다고 오해할 수 있다.
+### 수치 변경
+- 고르는 master: summary 검색(망원경 이름으로 가장 가까운 그룹 전체, 그룹이 없으면 `max_days` 안; 카메라를 보지 않음) → 표가 그 밤에 정해 둔 master.
+  표의 규칙(표를 만드는 쪽의 규칙, 이 패키지는 찾기만 한다): 그 밤 그 망원경에 달린 카메라의 master만, master 헤더 SANITY 참, master `CCD-TEMP` −10 ± 2 ℃,
+  그 밤부터 7일 뒤까지 가운데 가장 가까운 것(없으면 가장 가까운 뒤의 것), flat은 flat 기간 안(없으면 기간 밖에서 빌리고 `FLATFLAG = 'outside period'`).
+  헤더 `CAM_ID`가 표의 카메라와 다르면 보정하지 않는다(`error`). 그래서 같은 raw에서 `BIASPATH`·`DARKPATH`·`FLATPATH`가 바뀔 수 있고, 처리 영상 화소와 그 하류
+  (`.bkgmap`·`.bkgrms`·검출·측광·ZP·깊이)가 따라 바뀐다. 같은 세 master를 직접 넘기면 화소는 0.19.0과 같다(`_correct_bdf`·선형성 코드는 그대로다).
+  근거(2026-11-30 밤 7DT 768장, 7개 타일): 이 버전은 768장 모두 표의 master로 보정했다(실패 0, 고른 master = 표 조회 결과; bias·dark는 같은 밤, flat은 같은 밤이나 다음 밤,
+  카메라가 헤더 `CAM_ID`와 같다). summary 검색을 같은 규칙으로 옮긴 재현(ezphot 실행 아님)과 비교하면, 이 영상을 처리할 때 쓰인 summary(11-26 상태)로는 768장 모두 bias·dark가 다른 master였다:
+  7DT08 48장(r·m450)은 이전 카메라(C31232)의 24일 전 밤(2026-11-06; 영상과 시각 차 23.5–23.9일) master, 나머지 720장은 같은 카메라의 6일 전 밤(2026-11-24; 5.6–5.9일) master.
+  flat은 72장(7DT03 m561·m575, 7DT08 m450 각 24장)에서 찾지 못해 `correct_bdf`가 실패했고, 나머지 696장은 다른 master였다(7DT08 r 24장은 이전 카메라).
+  그래서 이전 카메라 master로 처리된 것은 7DT08 r 24장, 같은 카메라의 6일 전 밤 master로 처리된 것은 672장이다. 12-18의 summary로 하면 다른 master는 7DT14 m875 flat 24장(같은 카메라)뿐이다.
+  영향 크기(한 장 표본): 이전 카메라 master를 받던 7DT08 r 100 s 한 장(`DATE-OBS` 2026-12-01T02:12:41)을 master만 바꿔 두 번 보정하고(표 master / 11-26 summary가 고른 master —
+  당시 master 파일은 지워져 같은 밤·같은 카메라로 다시 만든 master로 대신함) 같은 측광(이 버전의 `process_images`, 전처리 없이)으로 비교했다. 표 판 − 이전 판:
+  10″ `ZP_APER_3` −2.9 mmag, `ZPERR_APER_3` 21.6 → 16.2 mmag, `n_ref` 376 → 382, `SKYSIG` −0.5 %, `SEEING` 차이 0.001″ 미만.
+  같은 별의 10″ 등급(`MAGSKY_APER_3`, 영상 ZP를 더한 등급)은 flat 차이 때문에 시야를 따라 매끄럽게 달라졌다(밝은 별 4×4 구역 중앙값 +10 … −34 mmag, rstd 12 mmag; `MAGPOS_APER_3`로는 rstd 5 mmag).
+  `UL5SKY_APER_3`은 0.29 mag 깊어졌고(3″ 0.10 … 15″ 0.46 mag), 거의 전부 빈 조리개 잡음 비 `NOISE_RATIO_APER_3` 1.66 → 1.27에서 온다.
+  이전 카메라 bias·dark로 보정한 판에는 듬성듬성한 화소 결함(주로 큰 음수 값)으로 보이는 것이 남았다(카탈로그로 본 것이고 영상 화소로는 확인하지 않았다):
+  `FLAGS` = 0 천체 8,910개 가운데 79개의 10″ 플럭스(`FLUX_APER_3`)가 5″ 플럭스(`FLUX_APER_1`)보다 `FLUXERR_APER_3`의 5배 넘게 작았고(표 판 9,020개 가운데 0개), 전체 검출 가운데 1화소 크기 검출(`FWHM_IMAGE` < 1 px)이 114개(표 판 2개)였다.
+  같은 카메라의 6일 전 밤 master로 처리된 672장의 영향은 재지 않았다.
+- dark: 영상 노출과 상관없이 표의 dark(100 s; 7DT12 카메라 C31164 구간은 10 s, `DARKFLAG`에 표시)를 `EXPTIME` 비율로 맞춰 뺀다(`_correct_dark`는 그대로).
+  이전에는 같은 노출의 dark를 요구했다(없으면 실패, `dark_exptime_fallback=True`면 더 긴 노출 가운데 가장 짧은 것). 100 s가 아닌 영상은 쓰는 dark와 그 배율이 바뀐다.
+- 전파 오차 맵(`calculate_bkgrms_from_propagation`·`calculate_errormap_from_propagation`): master를 넘기지 않으면 summary 30일 검색 → 표. 맵이 달라질 수 있다.
+### 추가
+- 새 모듈 `ezphot.methods.mastermap`(`MasterMapError`는 `ezphot.methods`에서 export):
+  `read_master_map(path)` → `(표, md5)`; `lookup(표, unit, date_obs, filt, gain, xbinning, ccd_temp, cam_id=None, kinds=('bias', 'dark', 'flat'), check_files=True)` → 상태 사전
+  (영상을 열지 않는 순수 함수; 세 종류면 표 작성 측의 기준 찾기 코드와 같은 결과, 한 종류의 실패는 `kind` 키를 더 갖는다; `kinds`는 대소문자 무관, 비었거나 모르는 종류면 `ValueError`);
+  `lookup_inputs(image)` → 영상 헤더에서 읽은 `lookup` 인자; `masters_from_map(image, kinds, master_map=None, arg_names=None, map_arg=True)` → `({종류: MasterImage}, 헤더 카드)`,
+  `ok`가 아니면 `MasterMapError`(`arg_names`·`map_arg` = 오류 안내에 적을, 그 호출자가 받는 인자).
+  - 표 형식 `master_selection v1`: `units.<망원경>`의 `bias`·`dark_100s`·`flat.<필터>` 구간 목록(구간마다 master 한 장, `path` = 절대 경로, `size`·`mtime_ns`)과 `excluded` 구간 목록.
+    시각은 UTC, 구간은 시작 포함·끝 미포함, 경계가 16:00 UTC라 영상 `Time(DATE-OBS).isot`의 앞 19자로 바로 찾는다. 영상 밤 = (`DATE-OBS` − 16 h)의 날짜.
+    표의 `format`이 `master_selection v1`이 아니면 `read_master_map`이 `ValueError`를 낸다(`MasterMapError`가 아니다; `status` 값은 보지 않는다).
+  - 상태: 표에 없는 망원경 → `excluded` `telescope not in the map`. 영상 규칙(`GAIN` 2750·binning 1 `not GAIN 2750 1x1`, `CCD-TEMP` `frame sensor not -10 +- 2 C`, `no flat list`)이나
+    제외 구간에 걸리면 `excluded`(걸린 이유 모두). `waiting: …` 구간이면 `waiting`. 종류마다 구간 master가 없으면 `excluded` `no <kind> in the map`,
+    master 파일의 크기·mtime_ns가 표와 다르면 `error` `<kind> master changed after the map was built: <path>`, 파일이 없으면 `error` `<kind> master file missing: <path>`,
+    헤더 `CAM_ID`가 표의 카메라와 다르면 `error` `header CAM_ID <id> differs from the <kind> camera C<id>`.
+  - 필요한 종류만 찾는다: master를 일부만 넘기면 나머지만 표에서 찾는다. flat을 찾지 않을 때는 flat 규칙(그 필터의 flat 목록, 종류가 `flat`인 제외·`waiting` 구간,
+    종류가 없으면 필터가 정해진 구간)을 적용하지 않는다. 영상 규칙(`GAIN`·binning·`CCD-TEMP`)과 종류가 `all`이거나 종류도 필터도 없는 구간은 언제나 적용한다.
+  - 입력은 영상 헤더를 ezphot 속성대로 읽은 값: `telname`(`TELESCOP`), `obsdate`(`Time(DATE-OBS).isot`, UTC; 헤더에 `DATE-OBS`가 없으면 `ValueError` — JD·MJD·파일 이름으로 넘어가지 않는다),
+    `filter`, `gain`, `binning`(`BINNING`/`XBINNING`), `ccdtemp`(`CCDTEMP`/`CCD-TEMP`),
+    `CAM_ID`(정수로 읽지 못하면 없음으로 보고 카메라를 확인하지 않는다; 선형성 단계와 같은 해석).
+  - master는 표의 `path`를 그대로 연다(`CALIBDATA_MASTERDIR`에 붙이지 않는다). 표와 master는 읽기만 한다.
+  - 표 읽기 비용: 프로세스(병렬 작업자)마다 처음 쓸 때 약 17 MB JSON을 한 번 파싱하고, 그 뒤에는 영상마다 표 파일 `stat` 한 번과 master 파일 `stat`(종류마다 한 번)만 한다.
+- 설정 키 `CALIBDATA_MASTERMAP`(`config/common/calibdata.config`): 표 JSON의 경로. 패키지 기본 config와 새로 만드는 config(`Configuration` 기본값)에 들어 있다(값은 이 서버의 운영 표 파일).
+  파일 경로라서 설정 초기화·망원경 등록 때 디렉터리로 만들지 않는다. 망원경을 새로 등록하면 `calibdata.config`를 기본값으로 다시 쓰므로(다른 키와 같다) 다른 경로를 쓰려면 그 뒤에 다시 넣는다.
+  `tests/make_isolated_home.py`는 이 키를 실제 경로 그대로 둔다(`CATALOG_DIR`과 같은 예외; 실제 config에 키가 없으면 격리 config에도 없다).
+- 표 경로 인자 `master_map=None`(None = 설정; 키워드 전용): `ImageMethod.correct_bdf`·`correct_bias`·`correct_dark`·`correct_flat`·`get_masterframe`,
+  `Preprocess.get_masterframe_from_image`, `process_image`·`process_images`, CLI `process_images --master-map <경로>`(`--preprocess`와 함께).
+- 처리 영상 헤더:
+  - `correct_bdf`: `MMAPFILE`(표 파일 이름), `MMAPMD5`(읽은 표의 md5), `BIASDAYS`·`DARKDAYS`·`FLATDAYS`(master 밤 − 영상 밤, 일, + = 뒤의 밤; 표에서 찾은 것만),
+    `DARKFLAG`·`FLATFLAG`(표의 flag, 없으면 빈 값; 예 `outside period`), `MCAMERA`(표의 카메라, 예 `C31091`). 세 master를 모두 직접 넘기면 `MMAPFILE`·`MMAPMD5`는 빈 값이고 나머지는 쓰지 않는다.
+    이번 실행이 쓰지 않는 이 카드들이 입력 헤더에 있으면 지운다(`LIN*`과 같은 방식). `BIASPATH`·`DARKPATH`·`FLATPATH`(표의 `path`)와 `LIN*`은 그대로다.
+  - `correct_bias`·`correct_dark`·`correct_flat`(따로 부를 때): 표에서 찾았을 때만 `MMAPFILE`·`MMAPMD5`·`MCAMERA`와 그 종류의 `*DAYS`(dark·flat은 `*FLAG`도)를 더한다. 지우는 카드는 없다.
+  - 통로: `Preprocess.correct_bdf`·`correct_bias`·`correct_dark`·`correct_flat`의 새 인자 `master_cards=None`(`**kwargs` 앞).
+- `process_images` 요약: 표가 master를 주지 않은 영상은 `success=False`, `step='correct_bdf'`, `error='<status>: <이유들>'`(예외 이름 없이, 이유는 `; `로 잇는다;
+  예 `excluded: telescope not in the map`, `waiting: waiting: flat state pending in g …`). 영상 데이터를 읽기 전에 멈추므로 보정 영상은 쓰지 않는다.
+  다른 실패의 `error`는 그대로 `"<예외 타입>: <메시지>"`이고 열·종료 코드도 그대로다. 예외 메시지(`str(e)`)는 같은 문자열 뒤에 표 파일 이름과,
+  그 호출이 master를 직접 받으면 넘길 인자 이름(`bias_image=` 등, 오차 맵은 `mbias=` 등)을 덧붙인다.
+### 수정
+- `ImageMethod.correct_bias`·`correct_dark`·`correct_flat`: master를 넘기지 않으면 `(영상, 표)` 묶음을 그대로 `Preprocess`에 넘겨 실패하던 것.
+- `ImageMethod.correct_bdf`: master를 못 찾으면 묶음 반환 때문에 `is None` 검사가 걸리지 않아 `AttributeError`가 나던 것 → 어느 master가 왜 없는지 적은 `MasterMapError`.
+- `Preprocess.generate_masterframe`: 묶음에 bias(또는 100 s dark)가 없을 때 가져온 기존 master를 `(영상, 표)` 묶음째 넣어 다음 단계에서 실패하던 것. 이제 표의 master 하나를 쓴다.
+  가져온 bias는 `save=True`여도 다시 쓰지 않고(이전에는 쓰려다 실패), 가져온 dark는 자기 노출(`str(EXPTIME)`, 보통 `'100.0'`)을 키로 두되
+  그 묶음에서 만든 같은 노출 dark가 있으면 그것을 남긴다.
+
 ## 0.19.0 (2026-12-18)
 사용처가 확인할 것: 7DT raw를 `correct_bdf`로 전처리하면(`process_images --preprocess`, `ImageMethod.correct_bdf`, `Preprocess.correct_bdf`) **기본으로 선형성 보정이 들어간다**.
 전처리 없이 이미 처리된 영상에서 시작하는 레시피(`--preprocess` 없는 process_images, stack, dia, forced_photometry, target_photometry, qa, visualize)와

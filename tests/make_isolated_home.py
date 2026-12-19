@@ -9,8 +9,9 @@ write into the archive (~/ezphot/data, shared with BRIDGE).
 
 $T/home/ezphot/config is a copy of ~/ezphot/config whose data and log dirs (common/*.config, and the *_LOGDIR /
 *_HISTORYDIR of specific/<telkey>/*.config) point to $T/archive and $T/log.
-CATALOG_DIR, the SExtractor/SCAMP/SWarp/PSFEx parameter dirs and ~/.astropy stay real (read; the catalog cache
-may gain new files). Inputs given with --paths are only read; products land under $T/archive.
+CATALOG_DIR, CALIBDATA_MASTERMAP (the master map JSON, read only; present only if the real config has it), the
+SExtractor/SCAMP/SWarp/PSFEx parameter dirs and ~/.astropy stay real (read; the catalog cache may gain new files).
+Inputs given with --paths are only read; products land under $T/archive.
 Afterwards `find <real tile dirs> ~/ezphot/data/refdata -newer $T/marker` must print nothing.
 $T holds a copy of the gwportal credentials and the products (~60 GB per baseline tile): delete it when done.
 """
@@ -23,6 +24,7 @@ import time
 from pathlib import Path
 
 BASE = Path('/lyman/data1/factory_hhchoi/scratch/ezphot-iso')
+KEEP_REAL = ('CATALOG_DIR', 'CALIBDATA_MASTERMAP')   # config keys left pointing to the real paths
 
 
 def make_isolated_home(purpose: str, base: Path = BASE) -> Path:
@@ -40,7 +42,7 @@ def make_isolated_home(purpose: str, base: Path = BASE) -> Path:
         conf = json.loads(f.read_text())
         changed = False
         for key, val in conf.items():
-            if not isinstance(val, str) or key == 'CATALOG_DIR':
+            if not isinstance(val, str) or key in KEEP_REAL:
                 continue
             for src, dst in redirect.items():
                 if val == src or val.startswith(src + '/'):
@@ -52,7 +54,7 @@ def make_isolated_home(purpose: str, base: Path = BASE) -> Path:
     # refuse to hand out a HOME that still points into the real data/log dirs
     for f in conf_files:
         for key, val in json.loads(f.read_text()).items():
-            if key != 'CATALOG_DIR' and isinstance(val, str) and val.startswith(tuple(redirect)):
+            if key not in KEEP_REAL and isinstance(val, str) and val.startswith(tuple(redirect)):
                 raise RuntimeError(f'{f.relative_to(cfg)}: {key} still points to {val}')
 
     if (real_home / '.astropy').exists():

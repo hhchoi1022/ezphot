@@ -9,6 +9,8 @@ import numpy as np
 # Parsed *.config files, keyed by absolute path; read once per process.
 # Cleared when this process writes config files; changes made by other processes need a restart.
 _CONFIG_CACHE = dict()
+# Config keys whose value is a file path: never created as a directory by _ensure_dirs_exist
+_FILE_KEYS = ('CALIBDATA_MASTERMAP',)
 
 def _clear_config_cache():
     _CONFIG_CACHE.clear()
@@ -91,8 +93,9 @@ class Configuration:
         # Reload configuration and ensure all directories exist
         self._configfiles_global = list(self.path_config_global.glob('*.config'))
         self.config = self._load_configuration(self._configfiles_global)
-        for path in list(self.config.values()):
-            self._ensure_dirs_exist(path)
+        for key, path in list(self.config.items()):
+            if key not in _FILE_KEYS:
+                self._ensure_dirs_exist(path)
         
         if not self._silent:
             print(f"[ezphot] Initialization complete. Config: {self.path_config}")
@@ -107,8 +110,9 @@ class Configuration:
         # Create config files
         self._register_telescope()
         
-        for path in list(self.config.values()):
-            self._ensure_dirs_exist(path)
+        for key, path in list(self.config.items()):
+            if key not in _FILE_KEYS:
+                self._ensure_dirs_exist(path)
             
     @property
     def available_telescope_keys(self):
@@ -242,6 +246,7 @@ class Configuration:
         calibdata_config = dict(
             CALIBDATA_DIR = str(self.path_data / 'calibdata'),
             CALIBDATA_MASTERDIR = str(self.path_data / 'mcalibdata'),
+            CALIBDATA_MASTERMAP = '/lyman/data1/factory_hhchoi/code/calibration/ims_20261216/tables/master_map/master_selection_v1.json',
             )
         refdata_config = dict(
             REFDATA_DIR = str(self.path_data / 'refdata'),

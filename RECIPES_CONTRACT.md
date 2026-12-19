@@ -7,7 +7,8 @@
 ## 1. 공통 규칙
 
 - **행 단위 실패**: 처리 레시피는 영상(또는 스택 묶음) 하나의 처리 실패로 멈추지 않는다. 요약 행마다
-  `success`(bool), `step`(실패한 단계 이름, 성공하면 `'done'`), `error`(`"<예외 타입>: <메시지>"`, 성공하면 빈 칸).
+  `success`(bool), `step`(실패한 단계 이름, 성공하면 `'done'`), `error`(`"<예외 타입>: <메시지>"`, 성공하면 빈 칸;
+  예외: process_images의 `MasterMapError`는 `"<status>: <이유들>"`, 아래 process_images).
   실패한 행의 값 열(측광 값·헤더 값)은 비어 있다. 단계 정보 열(dia의 `reference`·`subtracted`·`n_candidates`·`n_transients`,
   forced_photometry의 `bkg_source`·`bkgrms_source`·`catalog`·`n_ref`)은 실패하기 전에 정해진 만큼 채워져 있을 수 있다.
   실패한 영상의 산출물(카탈로그 등)은 없거나 중간 상태일 수 있으므로 `success`가 참인 행만 쓴다.
@@ -49,15 +50,18 @@
 ### process_images
 ```python
 process_images(images, ra=None, dec=None, do_preprocess=False, do_platesolve=True, config=None,
-               mag_faint_shift=0.0, n_proc=4, out=None, verbose=True, dark_exptime_fallback=False,
-               master_max_days=100, linearity=True) -> pandas.DataFrame
+               mag_faint_shift=0.0, n_proc=4, out=None, verbose=True,
+               *, linearity=True, master_map=None) -> pandas.DataFrame
 process_image(target_img, ra=None, dec=None, do_preprocess=False, do_platesolve=True, config=None,
-              mag_faint_shift=0.0, clear=True, bkgrms=None, dark_exptime_fallback=False, master_max_days=100,
-              linearity=True) -> dict
+              mag_faint_shift=0.0, clear=True, bkgrms=None, *, linearity=True, master_map=None) -> dict
 ```
 - `images`: `ImageSet` 또는 `ScienceImage` 목록. config 섹션: `circularmask`, `invalidmask`, `sourcemask`, `bkgmap`, `bkgrms`, `photometry`, `photcal`.
-- `master_max_days`(CLI `--master-max-days`): `do_preprocess`일 때 `correct_bdf`가 master bias·dark·flat 세 가지를 찾는 기간(일, `get_masterframe`의 `max_days`).
-  기본 100은 이전의 고정값과 같다.
+- `master_map`(CLI `--master-map`): `do_preprocess`일 때 `correct_bdf`가 master bias·dark·flat을 고르는 마스터 고르기 표(JSON) 경로.
+  `None`이면 설정 `CALIBDATA_MASTERMAP`(없으면 그 영상이 `step='correct_bdf'`, `error='ValueError: No master map: …'`로 실패).
+  표가 master를 주지 않는 영상(표의 상태 `excluded`·`waiting`·`error`; 표에 없는 망원경, `GAIN` 2750·1x1이 아닌 영상 등)은 `success=False`,
+  `step='correct_bdf'`, `error='<status>: <이유들>'`(예외 이름 없이, 이유는 `; `로 잇는다)이고 보정 영상을 쓰지 않는다. `waiting`은 표가 갱신된 뒤 다시 처리할 대상이다.
+  처리 영상 헤더 `MMAPFILE`·`MMAPMD5`·`BIASDAYS`·`DARKDAYS`·`FLATDAYS`·`DARKFLAG`·`FLATFLAG`·`MCAMERA`(`ImageMethod.correct_bdf` 참고). summary 열은 그대로다.
+  0.20.0에서 `dark_exptime_fallback`(`--dark-fallback`)·`master_max_days`(`--master-max-days`)는 없어졌다(master summary 검색과 함께).
 - `linearity`(CLI `--no-linearity`로 끔): `do_preprocess`일 때 `correct_bdf`의 7DT 선형성 보정(기본 켬). 7DT·`GAIN` 2750·1x1이고 카메라(raw `CAM_ID`,
   없으면 master bias 파일명의 `_C<id>`)가 패키지 표에 있는 프레임만 dark 빼기 뒤·flat 나누기 앞에 r(raw − bias)로 나눈다. 다른 프레임과 `--preprocess` 없는 실행은 그대로다.
   처리 영상 헤더 `LINCOR`(적용 여부)·`LINCAM`·`LINSRC`·`LINBCAM`·`LINTAB`·`LINWHY`(`Preprocess.correct_bdf` 참고). summary 열은 그대로다.

@@ -18,14 +18,13 @@ Python:
 
 CLI (images are found with DataBrowser('scidata') unless --paths is given):
     python -m ezphot.recipes.process_images --objname EG21 --observatory 7DT --filter m400 \
-        --ra 76.3 --dec -68.0 --n-proc 4 [--no-platesolve] [--preprocess [--dark-fallback] [--master-max-days 100] [--no-linearity]] \
+        --ra 76.3 --dec -68.0 --n-proc 4 [--no-platesolve] [--preprocess [--master-map map.json] [--no-linearity]] \
         [--out summary.csv]
-    --master-max-days : with --preprocess, search window in days of the master bias, dark and flat (default 100).
+    --master-map : with --preprocess, the master map JSON that gives each frame its master bias, dark and flat
+    (default: config CALIBDATA_MASTERMAP; see ezphot.methods.mastermap). A frame the map does not give masters for
+    fails with step 'correct_bdf' and error '<status>: <reasons>' (status excluded / waiting / error).
     --no-linearity : with --preprocess, skip the 7DT linearity correction of correct_bdf (default on; applied only to 7DT
     GAIN 2750 1x1 frames of a camera in the table, see Preprocess.correct_bdf).
-    --dark-fallback : with --preprocess, pick the nearest master group from darks of any exposure; in its nearest night
-    with a dark not shorter than the frame, use the frame's exposure, else the shortest longer one (scaled by EXPTIME);
-    see Preprocess.get_masterframe.
     --no-figures : skip process_images' own diagnostic PNGs (sourcemask, bkgmap, bkgrms,
     photcal refcat/zp_mag/zp_color/zp_2d) for speed. Measured values are unchanged. The visualize gallery's
     background and ZP Calibration cells are empty unless PNGs from an earlier run remain (they are not deleted);
@@ -41,6 +40,7 @@ from typing import List, Optional, Union
 import pandas as pd
 
 from ezphot.imageobjects import Errormap, ImageSet, ScienceImage
+from ezphot.methods import MasterMapError
 from ezphot.recipes import defaults as D
 from ezphot.recipes._common import NothingToDo
 from ezphot.recipes._progress import run_tasks
@@ -79,17 +79,16 @@ def process_image(target_img: ScienceImage,
                   mag_faint_shift: float = 0.0,
                   clear: bool = True,
                   bkgrms: Errormap = None,
-                  dark_exptime_fallback: bool = False,
-                  master_max_days: float = 100,
-                  linearity: bool = True) -> dict:
+                  *,
+                  linearity: bool = True,
+                  master_map: Union[str, Path] = None) -> dict:
     """Run the chain on one image. Never raises; returns a summary row with success/error.
 
     mag_faint_shift : added to the per-filter reference-star faint limit (mag_upper), e.g. 1.5
     to include fainter stars in the ZP fit and the ZP figures.
     bkgrms : use this error map instead of calculating one (stacks keep the propagated bkgrms).
-    dark_exptime_fallback : passed to correct_bdf (do_preprocess only).
-    master_max_days : passed to correct_bdf (do_preprocess only): max_days of the master bias, dark and flat search.
     linearity : passed to correct_bdf (do_preprocess only): 7DT linearity correction.
+    master_map : passed to correct_bdf (do_preprocess only): master map JSON (None = config CALIBDATA_MASTERMAP).
     """
     cfg = _config(config)
     row = dict(path=str(target_img.path), raw_path=str(target_img.path), telname=None, filter=None,
@@ -104,8 +103,7 @@ def process_image(target_img: ScienceImage,
                    exptime=target_img.exptime)
         if do_preprocess:
             row['step'] = 'correct_bdf'
-            target_img = target_img.correct_bdf(save=True, verbose=False, dark_exptime_fallback=dark_exptime_fallback,
-                                                master_max_days=master_max_days, linearity=linearity)
+            target_img = target_img.correct_bdf(save=True, verbose=False, linearity=linearity, master_map=master_map)
             row['path'] = str(target_img.path)
         if do_platesolve and _needs_platesolve(target_img):
             row['step'] = 'platesolve'
@@ -153,6 +151,9 @@ def process_image(target_img: ScienceImage,
             row[k] = header.get(k)
         row['success'] = True
         row['step'] = 'done'
+    except MasterMapError as e:
+        # '<status>: <reasons>' (no exception name): waiting / excluded / error frames are picked by the prefix
+        row['error'] = f"{e.status}: {'; '.join(e.reasons)}"
     except Exception as e:
         row['error'] = f"{type(e).__name__}: {e}"
     finally:
@@ -167,7 +168,7 @@ def process_image(target_img: ScienceImage,
 
 
 def _worker(args):
-    return process_image(*args)
+    return process_image(*args[:9], linearity=args[9], master_map=args[10])
 
 
 def process_images(images: Union[ImageSet, List[ScienceImage]],
@@ -180,9 +181,9 @@ def process_images(images: Union[ImageSet, List[ScienceImage]],
                    n_proc: int = 4,
                    out: Union[str, Path] = None,
                    verbose: bool = True,
-                   dark_exptime_fallback: bool = False,
-                   master_max_days: float = 100,
-                   linearity: bool = True) -> pd.DataFrame:
+                   *,
+                   linearity: bool = True,
+                   master_map: Union[str, Path] = None) -> pd.DataFrame:
     """Run process_image over an ImageSet / list and return (and save) the summary table."""
     imgs = list(images.target_images) if isinstance(images, ImageSet) else list(images)
     if len(imgs) == 0:
@@ -193,8 +194,8 @@ def process_images(images: Union[ImageSet, List[ScienceImage]],
     out = Path(out).expanduser()
     out.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
-    tasks = [(img, ra, dec, do_preprocess, do_platesolve, config, mag_faint_shift, True, None, dark_exptime_fallback,
-              master_max_days, linearity) for img in imgs]
+    tasks = [(img, ra, dec, do_preprocess, do_platesolve, config, mag_faint_shift, True, None, linearity, master_map)
+             for img in imgs]
     rows = run_tasks(_worker, tasks, n_proc, out)
     summary = pd.DataFrame(rows)
     summary.to_csv(out, index=False)
@@ -232,11 +233,9 @@ def main(argv=None):
     ap.add_argument('--pattern', default='*.fits')
     ap.add_argument('--ra', type=float); ap.add_argument('--dec', type=float)
     ap.add_argument('--preprocess', action='store_true', help='run correct_bdf first')
-    ap.add_argument('--dark-fallback', action='store_true',
-                    help='with --preprocess: nearest master group of any dark exposure, its nearest night with a '
-                         'dark not shorter than the frame; same exposure, else the shortest longer dark (scaled)')
-    ap.add_argument('--master-max-days', type=float, default=100,
-                    help='with --preprocess: search window in days of the master bias, dark and flat (default 100)')
+    ap.add_argument('--master-map',
+                    help='with --preprocess: master map JSON of the master bias, dark and flat '
+                         '(default: config CALIBDATA_MASTERMAP)')
     ap.add_argument('--no-linearity', action='store_true',
                     help='with --preprocess: skip the 7DT linearity correction of correct_bdf (default on)')
     ap.add_argument('--no-platesolve', action='store_true')
@@ -254,8 +253,7 @@ def main(argv=None):
     config = {s: {'save_fig': False} for s in FIGURE_CONFIG_KEYS} if a.no_figures else None
     summary = process_images(imgs, ra=a.ra, dec=a.dec, do_preprocess=a.preprocess,
                              do_platesolve=not a.no_platesolve, config=config, mag_faint_shift=a.faint_shift,
-                             n_proc=a.n_proc, out=a.out, dark_exptime_fallback=a.dark_fallback,
-                             master_max_days=a.master_max_days, linearity=not a.no_linearity)
+                             n_proc=a.n_proc, out=a.out, linearity=not a.no_linearity, master_map=a.master_map)
     return 0 if summary['success'].all() else 1
 
 

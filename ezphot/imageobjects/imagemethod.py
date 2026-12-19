@@ -11,7 +11,9 @@ class ImageMethod:
     def correct_bias(self,
                      bias_image: Union[CalibrationImage, MasterImage] = None,
                      save: bool = False,
-                     verbose: bool = True
+                     verbose: bool = True,
+                     *,
+                     master_map: str = None
                      ):
         
         """
@@ -20,31 +22,44 @@ class ImageMethod:
         Parameters
         ----------
         bias_image : CalibrationImage or MasterImage
-            The bias image to correct bias.
+            The bias image to correct bias. None = the master bias of the master map (header MMAPFILE, MMAPMD5, BIASDAYS, MCAMERA).
         save : bool, optional
             Whether to save the corrected image.
+        master_map : str or Path, optional
+            The master map JSON used when bias_image is None. None = config CALIBDATA_MASTERMAP.
 
         Returns
         -------
         calib_image : ScienceImage
             The corrected image.
+
+        Raises
+        ------
+        MasterMapError
+            bias_image is None and the map gives no master bias for this image (nothing is read or written).
         """
         from ezphot.methods import Preprocess
+        from ezphot.methods.mastermap import masters_from_map
+        master_cards = None
         if bias_image is None:
-            bias_image = self.get_masterframe(imagetyp = 'BIAS', max_days = 100)
+            masters, master_cards = masters_from_map(self, kinds = ('bias',), master_map = master_map)
+            bias_image = masters['bias']
         preprocess = Preprocess()
         calib_image = preprocess.correct_bias(
             target_img = self,
             bias_image = bias_image,
             save = save,
-            verbose = verbose
+            verbose = verbose,
+            master_cards = master_cards
         )
         return calib_image
     
     def correct_dark(self,
                      dark_image: Union[CalibrationImage, MasterImage] = None, 
                      save : bool = False,
-                     verbose: bool = True
+                     verbose: bool = True,
+                     *,
+                     master_map: str = None
                      ):
         """
         Correct dark in the image.
@@ -52,31 +67,45 @@ class ImageMethod:
         Parameters
         ----------
         dark_image : CalibrationImage or MasterImage
-            The dark image to correct dark.
+            The dark image to correct dark. None = the master dark of the master map, scaled by EXPTIME
+            (header MMAPFILE, MMAPMD5, DARKDAYS, DARKFLAG, MCAMERA).
         save : bool, optional
             Whether to save the corrected image.
+        master_map : str or Path, optional
+            The master map JSON used when dark_image is None. None = config CALIBDATA_MASTERMAP.
         
         Returns
         -------
         calib_image : ScienceImage
             The corrected image.
+
+        Raises
+        ------
+        MasterMapError
+            dark_image is None and the map gives no master dark for this image (nothing is read or written).
         """
         from ezphot.methods import Preprocess
+        from ezphot.methods.mastermap import masters_from_map
+        master_cards = None
         if dark_image is None:
-            dark_image = self.get_masterframe(imagetyp = 'DARK', max_days = 100)
+            masters, master_cards = masters_from_map(self, kinds = ('dark',), master_map = master_map)
+            dark_image = masters['dark']
         preprocess = Preprocess()
         calib_image = preprocess.correct_dark(
             target_img = self,
             dark_image = dark_image,
             save = save,
-            verbose = verbose
+            verbose = verbose,
+            master_cards = master_cards
         )
         return calib_image
     
     def correct_flat(self,
                      flat_image: Union[CalibrationImage, MasterImage] = None,
                      save: bool = False,
-                     verbose: bool = True
+                     verbose: bool = True,
+                     *,
+                     master_map: str = None
                      ):
         """
         Correct flat in the image.
@@ -84,24 +113,36 @@ class ImageMethod:
         Parameters
         ----------
         flat_image : CalibrationImage or MasterImage    
-            The flat image to correct flat.
+            The flat image to correct flat. None = the master flat of the master map for the image filter
+            (header MMAPFILE, MMAPMD5, FLATDAYS, FLATFLAG, MCAMERA).
         save : bool, optional
             Whether to save the corrected image.
+        master_map : str or Path, optional
+            The master map JSON used when flat_image is None. None = config CALIBDATA_MASTERMAP.
 
         Returns
         -------
         calib_image : ScienceImage
             The corrected image.
+
+        Raises
+        ------
+        MasterMapError
+            flat_image is None and the map gives no master flat for this image (nothing is read or written).
         """
         from ezphot.methods import Preprocess
+        from ezphot.methods.mastermap import masters_from_map
+        master_cards = None
         if flat_image is None:
-            flat_image = self.get_masterframe(imagetyp = 'FLAT', max_days = 100)
+            masters, master_cards = masters_from_map(self, kinds = ('flat',), master_map = master_map)
+            flat_image = masters['flat']
         preprocess = Preprocess()
         calib_image = preprocess.correct_flat(
             target_img = self,
             flat_image = flat_image,
             save = save,
             verbose = verbose,
+            master_cards = master_cards
         )
         return calib_image
     
@@ -111,67 +152,66 @@ class ImageMethod:
                     flat_image: Union[CalibrationImage, MasterImage] = None,
                     save: bool = False,
                     verbose: bool = True,
-                    dark_exptime_fallback: bool = False,
-                    master_max_days: float = 100,
-                    linearity: bool = True
+                    *,
+                    linearity: bool = True,
+                    master_map: str = None
                     ):
         """
         Correct bias, dark, and flat.
         
+        The masters not given are taken from the master map (one lookup by the image header: TELESCOP, DATE-OBS, FILTER,
+        GAIN, XBINNING, CCD-TEMP, CAM_ID; see ezphot.methods.mastermap) before any image data is read. Its status must be
+        'ok', otherwise MasterMapError and no image is corrected or written. The map only covers 7DT GAIN 2750 1x1 frames:
+        other frames need all three masters passed directly.
+        
         Parameters
         ----------
         bias_image : CalibrationImage or MasterImage
-            The bias image to correct bias, dark, and flat.
+            The bias image to correct bias, dark, and flat. None = from the master map.
         dark_image : CalibrationImage or MasterImage
-            The dark image to correct bias, dark, and flat.
+            The dark image to correct bias, dark, and flat. None = from the master map (its 100 s dark, scaled by EXPTIME).
         flat_image : CalibrationImage or MasterImage
-            The flat image to correct bias, dark, and flat.
+            The flat image to correct bias, dark, and flat. None = from the master map.
         save : bool, optional
             Whether to save the corrected image.
-        dark_exptime_fallback : bool, optional
-            When dark_image is None, choose the master group from darks of any exposure and, in its nearest
-            night with a dark not shorter than the frame, use the same exposure, else the shortest longer one
-            (see Preprocess.get_masterframe).
-        master_max_days : float, optional
-            max_days of get_masterframe for the bias, dark and flat that are not given (default 100).
         linearity : bool, optional
             7DT linearity correction between the dark subtraction and the flat division (default True; only 7DT GAIN 2750
             1x1 frames of a camera in the table, header LINCOR etc.; see Preprocess.correct_bdf).
+        master_map : str or Path, optional
+            The master map JSON for the masters not given. None = config CALIBDATA_MASTERMAP (ValueError when not set).
+            Header: MMAPFILE (map file name), MMAPMD5, BIASDAYS / DARKDAYS / FLATDAYS (master night - frame night, masters
+            from the map only), DARKFLAG / FLATFLAG (the map's flag), MCAMERA (the map's camera); with all three masters
+            given MMAPFILE and MMAPMD5 are empty.
 
         Returns
         -------
         calib_image : ScienceImage
             The corrected image.
+
+        Raises
+        ------
+        MasterMapError
+            A master is not given and the map's status for this image is not 'ok' (attributes status, reasons, kind).
         """
         from ezphot.methods import Preprocess
-        if bias_image is None:
-            bias_image = self.get_masterframe(imagetyp = 'BIAS', max_days = master_max_days)
-            if bias_image is None:
-                raise ValueError("Cannot correct bias, dark, and flat: Required bias frame is missing.")
-            else:
-                bias_image = bias_image[0]
-        if dark_image is None:
-            dark_image = self.get_masterframe(imagetyp = 'DARK', max_days = master_max_days, dark_exptime_fallback = dark_exptime_fallback)
-            if dark_image is None:
-                raise ValueError("Cannot correct bias, dark, and flat: Required dark frame is missing.")
-            else:
-                dark_image = dark_image[0]
-        if flat_image is None:
-            flat_image = self.get_masterframe(imagetyp = 'FLAT', max_days = master_max_days)
-            if flat_image is None:
-                raise ValueError("Cannot correct bias, dark, and flat: Required flat frame is missing.")
-            else:
-                flat_image = flat_image[0]
+        from ezphot.methods.mastermap import masters_from_map
+        masters = dict(bias = bias_image, dark = dark_image, flat = flat_image)
+        kinds = tuple(kind for kind, image in masters.items() if image is None)
+        master_cards = None
+        if kinds:
+            found, master_cards = masters_from_map(self, kinds = kinds, master_map = master_map)
+            masters.update(found)
 
         preprocess = Preprocess()
         calib_image = preprocess.correct_bdf(
             target_img = self,
-            bias_image = bias_image,
-            dark_image = dark_image,
-            flat_image = flat_image,
+            bias_image = masters['bias'],
+            dark_image = masters['dark'],
+            flat_image = masters['flat'],
             save = save,
             verbose = verbose,
-            linearity = linearity
+            linearity = linearity,
+            master_cards = master_cards
         )
         return calib_image
     
@@ -522,11 +562,11 @@ class ImageMethod:
         target_ivpmask : Mask
             The invalid mask.
         mbias : CalibrationImage
-            The bias frame.
+            The bias frame. None = from the master map (config CALIBDATA_MASTERMAP; MasterMapError when it gives none).
         mdark : CalibrationImage
-            The dark frame.
+            The dark frame. None = from the master map.
         mflat : CalibrationImage
-            The flat frame.
+            The flat frame. None = from the master map.
         mflaterr : Errormap
             The flat error map.
         save : bool
@@ -544,8 +584,7 @@ class ImageMethod:
             The background RMS map.
         """
         
-        from ezphot.methods import Preprocess
-        preprocess = Preprocess()
+        from ezphot.methods.mastermap import masters_from_map
         # prepare the data
         if target_bkg is None:
             if self.bkgmap is None:
@@ -554,14 +593,12 @@ class ImageMethod:
                 target_bkg = self.bkgmap
         
         mbias_path, mdark_path, mflat_path = None, None, None
-        if mbias is None:
-            mbias = preprocess.get_masterframe_from_image(self, 'bias', 30)[0]
-        if mdark is None:
-            mdark = preprocess.get_masterframe_from_image(self, 'dark', 30)[0]
-        if mflat is None:
-            mflat = preprocess.get_masterframe_from_image(self, 'flat', 30)[0]
-        if mbias is None or mdark is None or mflat is None:
-            raise ValueError("Cannot calculate background RMS: required calibration frames are missing.")
+        # Masters not given: from the master map (MasterMapError when it gives none)
+        masters = dict(bias = mbias, dark = mdark, flat = mflat)
+        kinds = tuple(kind for kind, image in masters.items() if image is None)
+        if kinds:
+            masters.update(masters_from_map(self, kinds = kinds, arg_names = dict(bias = 'mbias', dark = 'mdark', flat = 'mflat'), map_arg = False)[0])
+        mbias, mdark, mflat = masters['bias'], masters['dark'], masters['flat']
 
         from ezphot.methods import ErrormapGenerator
         errormapgenerator = ErrormapGenerator()
@@ -653,11 +690,11 @@ class ImageMethod:
         target_ivpmask : Mask
             The invalid mask.
         mbias : CalibrationImage
-            The bias frame.
+            The bias frame. None = from the master map (config CALIBDATA_MASTERMAP; MasterMapError when it gives none).
         mdark : CalibrationImage
-            The dark frame.
+            The dark frame. None = from the master map.
         mflat : CalibrationImage
-            The flat frame.
+            The flat frame. None = from the master map.
         mflaterr : Errormap
             The flat error map.
         save : bool
@@ -674,19 +711,16 @@ class ImageMethod:
         target_sourcerms : Errormap
             The source RMS map.
         """
-        from ezphot.methods import Preprocess
-        preprocess = Preprocess()
+        from ezphot.methods.mastermap import masters_from_map
         # prepare the data
 
         mbias_path, mdark_path, mflat_path = None, None, None
-        if mbias is None:
-            mbias = preprocess.get_masterframe_from_image(self, 'bias', 30)[0]
-        if mdark is None:
-            mdark = preprocess.get_masterframe_from_image(self, 'dark', 30)[0]
-        if mflat is None:
-            mflat = preprocess.get_masterframe_from_image(self, 'flat', 30)[0]
-        if mbias is None or mdark is None or mflat is None:
-            raise ValueError("Cannot calculate source RMS: required calibration frames are missing.")
+        # Masters not given: from the master map (MasterMapError when it gives none)
+        masters = dict(bias = mbias, dark = mdark, flat = mflat)
+        kinds = tuple(kind for kind, image in masters.items() if image is None)
+        if kinds:
+            masters.update(masters_from_map(self, kinds = kinds, arg_names = dict(bias = 'mbias', dark = 'mdark', flat = 'mflat'), map_arg = False)[0])
+        mbias, mdark, mflat = masters['bias'], masters['dark'], masters['flat']
 
         from ezphot.methods import ErrormapGenerator
         errormapgenerator = ErrormapGenerator()
@@ -756,37 +790,37 @@ class ImageMethod:
     
     def get_masterframe(self,
                         imagetyp: str,
-                        max_days: float = 10,
-                        dark_exptime_fallback: bool = False
+                        *,
+                        master_map: str = None
                         ):
         """
         Get master frame from the image.
         
-        This method will search for the master frame in the master frame directory.
+        The master is taken from the master map by this image's header (see ezphot.methods.mastermap).
         
         Parameters
         ----------
         imagetyp : str
-            The type of image to get the master frame from. (BIAS, DARK, FLAT)
-        max_days : float, optional
-            The maximum number of days to search for the master frame.
-        dark_exptime_fallback : bool, optional
-            DARK only: see Preprocess.get_masterframe.
+            The type of image to get the master frame from. (BIAS, DARK, FLAT; case-insensitive)
+        master_map : str or Path, optional
+            The master map JSON. None = config CALIBDATA_MASTERMAP.
             
         Returns
         -------
-        master_img : CalibrationImage
-            The master frame image.
-        master_frames_tbl : Table
-            Metadata of the master frame(s) found.
+        master_img : MasterImage
+            The master frame image (header loaded).
+
+        Raises
+        ------
+        MasterMapError
+            The map gives no master of this type for this image (status 'excluded', 'waiting' or 'error').
         """
         from ezphot.methods import Preprocess
         preprocess = Preprocess()
         result = preprocess.get_masterframe_from_image(
             target_img = self,
             imagetyp = imagetyp,
-            max_days = max_days,
-            dark_exptime_fallback = dark_exptime_fallback,
+            master_map = master_map,
             )
                 
         return result

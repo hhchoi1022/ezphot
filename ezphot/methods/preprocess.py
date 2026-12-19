@@ -20,6 +20,7 @@ from ccdproc import CCDData
 from ezphot.helper import Helper
 from ezphot.imageobjects import ScienceImage, CalibrationImage, MasterImage
 from ezphot.methods import Stack
+from ezphot.methods.mastermap import MASTERMAP_CARDS, masters_from_map
 
 # 7DT linearity function r(L) per camera (CAM_ID), r = recorded / linear signal at the level L = raw - bias [ADU]:
 # package copy of the final smoothed table (cam, logL = log10 L 0.0..4.6 step 0.1, r, ...; measured at GAIN 2750, 1x1).
@@ -77,7 +78,6 @@ class Preprocess:
     
     def __init__(self):
         self.helper = Helper()
-        self._cached_masterframe_tbl = None
 
     def __repr__(self):
         return f"Method class: {self.__class__.__name__}\n For help, use 'help(self)' or `self.help()`."
@@ -105,200 +105,38 @@ class Preprocess:
     def get_masterframe_from_image(self,
                                    target_img: ScienceImage or CalibrationImage,
                                    imagetyp: str = 'BIAS',
-                                   max_days: float = 30,
-                                   **kwargs):
+                                   *,
+                                   master_map: Union[str, Path] = None):
         """
         Get master frame from the image.
         
-        This method will search for the master frame in the master frame directory.
+        The master is taken from the master map (ezphot.methods.mastermap), by the image header
+        (TELESCOP, DATE-OBS, FILTER, GAIN, XBINNING, CCD-TEMP, CAM_ID).
         
         Parameters
         ----------
         target_img : ScienceImage or CalibrationImage
             The target image to get the master frame from.
         imagetyp : str, optional
-            The type of image to get the master frame from.
-        max_days : float, optional
-            The maximum number of days to search for the master frame.
+            The type of master frame: BIAS, DARK or FLAT (case-insensitive).
+        master_map : str or Path, optional
+            The master map JSON. None = config CALIBDATA_MASTERMAP.
             
         Returns
         -------
-        master_img : CalibrationImage
-            The master frame image.
-        master_frames_tbl : Table
-            Metadata of the master frame(s) found.
+        master_img : MasterImage
+            The master frame image (header loaded).
+
+        Raises
+        ------
+        MasterMapError
+            The map gives no master of this type for the image (status 'excluded', 'waiting' or 'error').
         """
-        from ezphot.imageobjects import MasterImage
         if not target_img.is_header_loaded:
             target_img.header
-            
-        dict_kwargs = dict()
-        dict_kwargs['observatory'] = target_img.observatory
-        dict_kwargs['telkey'] = target_img.telkey
-        dict_kwargs['telname'] = target_img.telname
-        dict_kwargs['imagetyp'] = imagetyp
-        dict_kwargs['obsdate'] = target_img.obsdate
-        dict_kwargs['exptime'] = target_img.exptime
-        dict_kwargs['filter_'] = target_img.filter
-        dict_kwargs['max_days'] = max_days
-        dict_kwargs.update(kwargs)
-
-        master_frames_tbl = self.get_masterframe(**dict_kwargs)
-        
-        master_img = MasterImage(master_frames_tbl[0]['file']) if master_frames_tbl else None
-        
-        return master_img, master_frames_tbl
-        
-    def get_masterframe(self,
-                        observatory: str,
-                        telkey: str,
-                        telname: str,
-                        imagetyp: str,
-                        obsdate: str,
-                        exptime: float = None,
-                        filter_: str = None,
-                        max_days: float = 30,
-                        verbose: bool = True,
-                        dark_exptime_fallback: bool = False):
-        """
-        Get master frame from the image.
-        
-        This method will search for the master frame in the master frame directory.
-        
-        Parameters
-        ----------
-        observatory : str, optional
-            The observatory to get the master frame from.
-        telkey : str, optional
-            The telescope key to get the master frame from.
-        telname : str, optional
-            The telescope name to get the master frame from.
-        imagetyp : str, optional
-            The type of image to get the master frame from.
-        exptime : float, optional
-            The exposure time of the image to get the master frame from.
-        filter_ : str, optional
-            The filter of the image to get the master frame from.
-        obsdate : str, optional
-            The observation date of the image to get the master frame from.
-        max_days : float, optional
-            The maximum number of days to search for the master frame.
-        dark_exptime_fallback : bool, optional
-            DARK only. If True, the group (or the max_days window) is chosen from darks of any exposure.
-            Within it, among darks with exposure >= exptime, the nearest night is taken (masters within 0.5 day
-            of the nearest one's obsdate), and in that night the dark of the same exposure, else the shortest
-            longer one (scaled by EXPTIME in correct_dark). Darks shorter than exptime are never used; None if none is left.
-            
-        Returns
-        -------
-        master_frames : Table
-            Metadata of the master frame(s) found.
-        """
-        from astropy.time import Time
-        import numpy as np
-
-        # Load summary tables
-        all_masterframe_info = {}
-        masterframe_summary_path = Path(self.helper.config['CALIBDATA_MASTERDIR']) / 'summary.ascii_fixed_width'
-        
-        if self._cached_masterframe_tbl is None:
-            if masterframe_summary_path.exists():
-                all_masterframe_tbl = ascii.read(masterframe_summary_path, format='fixed_width')
-            else:
-                self.helper.print(f"[WARNING] Master frame summary file not found: {masterframe_summary_path}", verbose)
-                return 
-            self._cached_masterframe_tbl = all_masterframe_tbl
-
-        all_masterframe_tbl = self._cached_masterframe_tbl
-
-        if len(all_masterframe_tbl) == 0:
-            raise FileNotFoundError("No calibration frame metadata found.")
-
-        # === Base mask ===
-        mask = np.ones(len(all_masterframe_tbl), dtype=bool)
-
-        # Apply filters
-        mask &= (all_masterframe_tbl['observatory'] == observatory)
-
-        mask &= (all_masterframe_tbl['telkey'] == telkey)
-
-        mask &= (all_masterframe_tbl['telname'] == telname)
-
-        mask &= (all_masterframe_tbl['imagetyp'] == imagetyp.upper())
-
-        dark_fallback = (dark_exptime_fallback and imagetyp.upper() == 'DARK' and exptime is not None
-                         and 'exptime' in all_masterframe_tbl.colnames)
-        if imagetyp.upper() == 'DARK' and exptime is not None and 'exptime' in all_masterframe_tbl.colnames:
-            # With dark_fallback the exposure is chosen after the group (below)
-            if not dark_fallback:
-                mask &= np.isclose(all_masterframe_tbl['exptime'], exptime)
-            
-        elif imagetyp.upper() == 'FLAT' and filter_ is not None and 'filtername' in all_masterframe_tbl.colnames:
-            mask &= (all_masterframe_tbl['filtername'] == filter_)
-
-        all_masterframe_tbl = all_masterframe_tbl[mask]
-        # === group_id logic ===
-        use_group_id = False
-        valid_group_id = None
-
-        obsdate_target = self.helper.flexible_time_parser(obsdate).mjd
-        obs_times = Time(all_masterframe_tbl['obsdate'], format='isot').mjd
-        delta_t = np.abs(obs_times - obsdate_target)
-        all_masterframe_tbl['time_difference'] = delta_t
-
-        if 'group_id' in all_masterframe_tbl.colnames:
-            # Try to find the nearest row with a valid group_id
-            sorted_indices = np.argsort(delta_t)
-            for idx in sorted_indices:
-                gid = all_masterframe_tbl['group_id'][idx]
-                if gid >= 0:
-                    valid_group_id = gid
-                    use_group_id = True
-                    break  # stop at the first valid group_id
-
-        if use_group_id:
-            sub_mask = (all_masterframe_tbl['group_id'] == valid_group_id)
-        else:
-            # Fallback to time-based filtering
-            delta_t = all_masterframe_tbl['time_difference']
-            within_range = delta_t < max_days
-            if not np.any(within_range):
-                self.helper.print("No calibration frame found within max_days.", verbose)
-                return None
-            sub_mask = within_range
-
-        if dark_fallback:
-            # Candidates: darks not shorter than the frame. Nearest night = candidates within 0.5 day of the nearest
-            # candidate's obsdate; in it the same exposure if present, else the shortest longer one
-            dark_exptimes = np.asarray(all_masterframe_tbl['exptime'], dtype=float)
-            candidates = np.asarray(sub_mask, dtype=bool) & ((dark_exptimes > exptime) | np.isclose(dark_exptimes, exptime))
-            if not np.any(candidates):
-                self.helper.print(f"No DARK with exptime >= {exptime} s in the selected master frames.", verbose)
-                return None
-            delta_t = np.asarray(all_masterframe_tbl['time_difference'], dtype=float)
-            nearest = np.argmin(np.where(candidates, delta_t, np.inf))
-            night = candidates & (np.abs(obs_times - obs_times[nearest]) < 0.5)
-            same_exptime = night & np.isclose(dark_exptimes, exptime)
-            if np.any(same_exptime):
-                sub_mask = same_exptime
-            else:
-                used_exptime = dark_exptimes[night].min()
-                sub_mask = night & np.isclose(dark_exptimes, used_exptime)
-                self.helper.print(f"DARK {used_exptime} s used for {exptime} s frame (scaled)", verbose)
-
-        # === Final filtering ===
-        filtered_tbl = all_masterframe_tbl[sub_mask]
-        
-        base_dir = Path(self.helper.config['CALIBDATA_MASTERDIR'])
-        filtered_tbl['file'] = [str((base_dir / Path(fname))) for fname in filtered_tbl['file']]
-
-        if len(filtered_tbl) == 0:
-            self.helper.print("No calibration frame found with the specified criteria.", verbose)
-            return None
-
-        filtered_tbl.sort('time_difference')
-
-        return filtered_tbl
+        kind = imagetyp.lower()
+        images, _ = masters_from_map(target_img, kinds = (kind,), master_map = master_map, arg_names = {})
+        return images[kind]
 
     def correct_bdf(self, 
                     target_img: ScienceImage, 
@@ -308,6 +146,7 @@ class Preprocess:
                     save : bool = False,
                     verbose: bool = True,
                     linearity: bool = True,
+                    master_cards: dict = None,
                     **kwargs
                     ):
         """
@@ -334,6 +173,10 @@ class Preprocess:
             Other frames, or False, give the same image as without it. A frame whose header has LINCOR = T is not corrected again.
             Header: LINCOR (applied), LINCAM (camera), LINSRC ('CAM_ID' or 'BIASPATH'), LINBCAM (bias-name camera, only when
             it differs from CAM_ID), LINTAB (sha256 of the table, applied only), LINWHY (reason, not applied only).
+        master_cards : dict, optional
+            Header cards of the master-map lookup of the masters not passed directly (mastermap.masters_from_map, as
+            ImageMethod.correct_bdf does): MMAPFILE, MMAPMD5, <KIND>DAYS, DARKFLAG / FLATFLAG, MCAMERA. None = every master
+            was passed directly: MMAPFILE and MMAPMD5 empty. Map cards of an earlier run that this run does not write are removed.
         **kwargs : dict, optional
             Additional keyword arguments.
 
@@ -390,6 +233,12 @@ class Preprocess:
             FCORTIME = Time.now().isot,
             FLATPATH = str(flat_image.path),
         )
+        # Master-map cards of this run only (MMAPFILE / MMAPMD5 empty when every master was passed directly)
+        mastermap_cards = dict(MMAPFILE = '', MMAPMD5 = '') if master_cards is None else master_cards
+        for key in MASTERMAP_CARDS:
+            if key not in mastermap_cards and key in calib_data.header:
+                del calib_data.header[key]
+        update_header_kwargs.update(mastermap_cards)
         if linearity_cards is not None:
             # Only this run's linearity cards: drop the ones an earlier run left that this run does not write
             for key in ('LINCAM', 'LINSRC', 'LINBCAM', 'LINTAB', 'LINWHY'):
@@ -450,7 +299,7 @@ class Preprocess:
             return None, dict(LINCOR = False, LINWHY = f'binning {binning} (table: 1)')
 
         # Camera: raw header CAM_ID ('31204', padded; not in 2025 raw headers), else the _C<id> of the master bias file name
-        # (masters have no CAM_ID). get_masterframe does not look at the camera, so the two can differ after a camera swap.
+        # (masters have no CAM_ID). The master map checks CAM_ID against its camera, but a bias passed directly can be of another camera.
         try:
             cam_raw = int(str(header['CAM_ID']).strip())
         except (KeyError, ValueError):
@@ -559,6 +408,7 @@ class Preprocess:
                      bias_image: Union[CalibrationImage, MasterImage],
                      save : bool = False,
                      verbose: bool = True,
+                     master_cards: dict = None,
                      **kwargs
                      ):
         """
@@ -572,6 +422,9 @@ class Preprocess:
             The bias image to correct bias.
         save : bool, optional
             Whether to save the corrected image.
+        master_cards : dict, optional
+            Header cards of the master-map lookup of bias_image (mastermap.masters_from_map), added to the header.
+            None = bias_image passed directly: no map cards are added.
         **kwargs : dict, optional
             Additional keyword arguments.
 
@@ -606,6 +459,8 @@ class Preprocess:
             BCORTIME = Time.now().isot,
             BIASPATH = str(bias_image.path),
         )
+        if master_cards is not None:
+            update_header_kwargs.update(master_cards)
         
         calib_data.header.update(update_header_kwargs)
         
@@ -629,6 +484,7 @@ class Preprocess:
                      dark_image: Union[CalibrationImage, MasterImage], 
                      save : bool = False,
                      verbose: bool = True,
+                     master_cards: dict = None,
                      **kwargs
                      ):
         """
@@ -642,6 +498,9 @@ class Preprocess:
             The dark image to correct dark.
         save : bool, optional
             Whether to save the corrected image.
+        master_cards : dict, optional
+            Header cards of the master-map lookup of dark_image (mastermap.masters_from_map), added to the header.
+            None = dark_image passed directly: no map cards are added.
         **kwargs : dict, optional
             Additional keyword arguments.
         
@@ -674,6 +533,8 @@ class Preprocess:
             DCORTIME = Time.now().isot,
             DARKPATH = str(dark_image.path),
         )
+        if master_cards is not None:
+            update_header_kwargs.update(master_cards)
         
         calib_data.header.update(update_header_kwargs)
         
@@ -696,6 +557,7 @@ class Preprocess:
                      flat_image: Union[CalibrationImage, MasterImage],
                      save : bool = False,
                      verbose: bool = True,
+                     master_cards: dict = None,
                      **kwargs
                      ):
         """
@@ -709,6 +571,9 @@ class Preprocess:
             The flat image to correct flat.
         save : bool, optional
             Whether to save the corrected image.
+        master_cards : dict, optional
+            Header cards of the master-map lookup of flat_image (mastermap.masters_from_map), added to the header.
+            None = flat_image passed directly: no map cards are added.
         **kwargs : dict, optional
             Additional keyword arguments.
 
@@ -740,6 +605,8 @@ class Preprocess:
             FCORTIME = Time.now().isot,
             FLATPATH = str(flat_image.path),
         )
+        if master_cards is not None:
+            update_header_kwargs.update(master_cards)
         
         calib_data.header.update(update_header_kwargs)
         
@@ -868,12 +735,12 @@ class Preprocess:
                     empty_memory(bias_imagelist)
                     
                     master_files[key]['BIAS'] = new_bias
+                    if save:
+                        new_bias.write(verbose = verbose)
                 else:
-                    new_bias = self.get_masterframe_from_image(target_img = group[0]['image'], imagetyp = 'BIAS')
+                    # No bias frames in this group: the master bias of the master map (read only, not written again)
+                    new_bias = masters_from_map(group[0]['image'], kinds = ('bias',), arg_names = dict(bias = 'mbias'), map_arg = False)[0]['bias']
                     master_files[key]['BIAS'] = new_bias
-                                
-                if save:
-                    new_bias.write(verbose = verbose)
                 
             if not master_files[key]['DARK']:
                 if not master_files[key]['BIAS']:
@@ -923,10 +790,10 @@ class Preprocess:
                   
 
                 if '100.0' not in master_files[key]['DARK'].keys():
-                    new_dark = self.get_masterframe_from_image(target_img = group[0]['image'],
-                                                    imagetyp = 'DARK',
-                                                    exptime = 100)
-                    master_files[key]['DARK']['100.0'] = new_dark
+                    # No 100 s dark made from this group: the master dark of the master map (its own exposure as the key,
+                    # not replacing a dark of that exposure made from this group)
+                    new_dark = masters_from_map(group[0]['image'], kinds = ('dark',), arg_names = dict(dark = 'mdark'), map_arg = False)[0]['dark']
+                    master_files[key]['DARK'].setdefault(str(new_dark.exptime), new_dark)
                 
             
             if not master_files[key]['FLAT']:    
@@ -987,9 +854,9 @@ class Preprocess:
 if __name__ == '__main__':
     self = Preprocess()
     target_img = ScienceImage('/home/hhchoi1022/ezphot/data/scidata/7DT/7DT_C361K_HIGH_1x1/T01222/7DT14/m625/7DT14_20241205_074017_T01222_m625_1x1_100.0s_0002.fits')
-    bias_image = target_img.get_masterframe(imagetyp = 'BIAS', max_days = 50)[0]
-    dark_image = target_img.get_masterframe(imagetyp = 'DARK', max_days = 50)[0]
-    flat_image = target_img.get_masterframe(imagetyp = 'FLAT', max_days = 50)[0]
+    bias_image = target_img.get_masterframe(imagetyp = 'BIAS')
+    dark_image = target_img.get_masterframe(imagetyp = 'DARK')
+    flat_image = target_img.get_masterframe(imagetyp = 'FLAT')
     verbose = True
 
 # %%
