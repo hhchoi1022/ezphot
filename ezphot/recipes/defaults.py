@@ -79,7 +79,10 @@ DIA = dict(reject_variable_sources=True, negative_detection=True, reverse_subtra
            save_transient_figure=True, save_candidate_figure=True,
            show_transient_numbers=100, show_candidate_numbers=100,
            # Kept out of the hotpants stamps: (ra, dec) deg positions besides the dia --ra/--dec target, radius arcsec
-           exclude_coords=None, exclude_radius_arcsec=10.0)
+           exclude_coords=None, exclude_radius_arcsec=10.0,
+           # Correlated noise of each difference image from 3000 random empty circles: transient S/N cut on
+           # SNR_CORR = SNR / max(k, 1) (k at the PSF size), sub_ header SKYSIG / UL3SKY / UL5SKY / NOISE_RATIO of the difference
+           n_empty_apertures=3000)
 
 FORCED_PHOTOMETRY = dict(aperture_diameter_arcsec=[3, 5, 7, 10, 15], aperture_diameter_seeing=[2.5, 3.5],
                          annulus_width_arcsec=None, verbose=False, visualize=False, save=True, save_fig=True)

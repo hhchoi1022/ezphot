@@ -1,5 +1,74 @@
 # Changelog
 
+## Unreleased
+수치 변경 + 추가 + 수정. dia 레시피는 기본으로 켜고, 메서드 기본값은 꺼짐(이전과 같음). 사용처가 확인할 것:
+- `recipes.dia`(기본 `defaults.DIA['n_empty_apertures'] = 3000`)의 후보 선택이 차영상의 화소 상관잡음을 반영한다.
+  같은 입력에서 요약 `n_candidates`·`n_transients`가 줄고 `.cat`의 `FLAG_SNR`·`FLAG_Transient`가 바뀐다. `.candidate`·`.transient`의 행은 0.20.0의 부분집합이다(k < 1은 판정에서 1로 둔다).
+  예외는 역차분(`reverse_subtraction=True`, dia 기본은 꺼짐)을 켠 경우다: 역차분 후보도 줄어 정방향 후보를 덜 지우므로, 0.20.0에 없던 정방향 후보가 남을 수 있다.
+- dia가 만드는 `sub_*` 헤더의 `SKYSIG`·`UL3SKY_*`·`UL5SKY_*`·`NOISE_RATIO_*`·`NOISE_RATIO_OK`가 과학 영상 값의 복사에서 차영상 자신의 값으로 바뀐다(과학 값은 `*SCI*` 키로 남는다).
+  그래서 차영상 깊이를 읽는 코드에서 값이 바뀐다: 헤더, `.info`의 depth(`UL5SKY_APER_3`), `sub_*.cat`·`.candidate`·`.transient`의 `UL3SKY_*`·`UL5SKY_*` 열, target_photometry dedupe를 `sub_` 카탈로그에 쓸 때.
+  `sub_` `SKYSIG`는 차영상 화소 σ이고, 개구 잡음은 `SKYSIG` × √A × `NOISE_RATIO_<s>`다. `SKYSIG`만으로 개구 잡음을 계산하면 IMAGE 방향 차영상에서 S/N을 `NOISE_RATIO`배(10″에서 2.3–5.7) 크게 얻는다.
+- 영향 크기(검증: 주입 스택 6장 × HiPS reference = 차영상 16장(IMAGE 7, TEMPLATE 9), 10″ = `APER_3`):
+  - IMAGE(convim `i`, `NOISE_RATIO_FWHM` 2.15–4.87): 주입 가짜가 아닌 transient 38–8084 → 2–16, `n_transients` −41…−98 %, `n_candidates` −27…−97 %.
+    TEMPLATE(k 1.09–1.17): `n_transients`·`n_candidates` 0…−5 %. 0.20.0에 없던 후보·transient 0. 차영상 픽셀·카탈로그 측광 열은 같다.
+  - 주입 고립 가짜의 transient 50 % 등급(iso 가짜, 밝은 쪽 회수율 A를 자유 변수로 둔 로지스틱의 p = A/2 등급; 정규화 방식에 따라 IMAGE 최대 0.8 mag): IMAGE 0.01–0.59 mag, TEMPLATE 0–0.06 mag 얕아진다. `.cat` 검출은 그대로다.
+    0.20.0 IMAGE 깊이는 실제 `FLUX_AUTO` S/N 1.5–3 가짜까지 transient로 받던 값이다(같은 영상에서 PSF가 1.2–1.8배 넓은 IMAGE가 TEMPLATE보다 깊게 나온 경우가 셋).
+  - 헤더 k 대 주입 가짜 `FLUX_AUTO` pull(S/N 15–60): 헤더가 큰 경우는 한 장, 최대 1.19배.
+  - `sub_` 헤더 `SKYSIG`: TEMPLATE 약 −1 %, IMAGE 0.19–0.88배. `UL5SKY_APER_3`: TEMPLATE −0.13…+0.006 mag(9개 중 8개 ±0.015), IMAGE −0.64…+0.09 mag.
+    카탈로그 `UL5SKY_APER_3` 열: 2.5 log10 `NOISE_RATIO_APER_3`만큼 얕아진다(TEMPLATE 0.16–0.33, IMAGE 0.93–1.89 mag; 0.20.0에서는 헤더와 열이 서로 달랐다).
+    `sub_` 헤더 `UL5SKY_AUTO`는 0.20.0 헤더(과학 영상 값) 대비 +0.76…+1.38 mag다(차영상 3장 실측; σ·k·ZP 차이 포함). 중앙값 `NPIX_AUTO` 53–137 px가 10″ 개구 면적(약 310 px)보다 작아, 같은 영상의 `UL5SKY_APER_3`보다 0.55–1.05 mag 깊다.
+    평균 면적이었다면 −2.3…+0.75 mag(`APER_3` 대비) 흔들렸다. `.candidate`·`.transient`의 `UL*SKY_AUTO` 열도 같은 값이다(헤더와 같은 면적).
+  - dia `--ra/--dec`의 대상 forced photometry(`MAGSKY`/`MAGERR`/`ZPERR`/`UL5SKY_APER_3`, `noise_ratio`)는 바뀌지 않는다(T18101 SN2025pht, 꺼짐 경로와 자리 끝까지 같음).
+- 바뀌지 않는 것: 카탈로그 `SNR`(= `FLUX_AUTO / FLUXERR_AUTO`), `FLUXERR_AUTO`·`MAGERR_*`·`MAG*_*`·`ZP_*`, 차영상 픽셀, dia 대상 forced 값(`MAGSKY/MAGERR/ZPERR/UL5SKY_APER_3`·`noise_ratio`·`host_source`; 이미 자기 빈 개구 500개로 보정하고 헤더 SKYSIG·UL을 읽지 않는다).
+- `Subtract.find_transients`·`ImageMethod.DIA`·`Subtract.select_transients`를 직접 부르는 코드는 새 인자를 주지 않으면 이전과 같다.
+### 수치 변경
+- `recipes.dia`(기본 설정; `Subtract.find_transients`/`ImageMethod.DIA`에 `n_empty_apertures`를 줄 때): 후보 판정이 `SNR > 5`에서 `SNR_CORR = SNR / max(k, 1) > 5`로 바뀐다.
+  SExtractor의 `FLUXERR_AUTO`는 화소 σ(`SKYSIG`, 전역 RMS)를 백색 잡음으로 보고 계산한다. 그런데 차영상은 합성곱·재투영 때문에 화소끼리 상관되어 있어서, 개구 합의 실제 잡음이 k배 크다.
+  레퍼런스의 seeing이 과학 영상보다 나빠 과학 영상을 합성곱하는 경우(convim `i`)에 k가 커서 잡음 덩어리가 후보로 잡혔다.
+  k(r) = SExtractor 내부 배경과 같은 메시 배경(SExtractor 설정의 메시, 기본 64 px)을 뺀 차영상 픽셀에서 무작위 빈 원(최대 3000개, 고정 seed) 합의 4σ 클립 std / (`SKYSIG` × √(π r²)). `AperturePhotometry._empty_aperture_ratios`를 쓰고, 0.15.0 photcal 깊이와 같은 측정이다.
+  메시 배경은 `sub_` 측광(`target_bkg` 없음, `BACK_TYPE AUTO`·`BACKPHOTO_TYPE GLOBAL`)에서 SExtractor가 `FLUX_AUTO`에서 빼는 것과 같은 종류로(SExtractor와 달리 무효 화소는 메시에서 뺀다), 판정용·헤더용 측정 전에 한 번 뺀다:
+  photutils `Background2D`, 그 영상의 SExtractor 설정 `BACK_SIZE`·`BACK_FILTERSIZE`(기본 64·3), 3σ 클립, `SExtractorBackground`, 마스크는 빈 원 조건과 같은 무효 화소.
+  메시보다 큰 배경 구조는 `FLUX_AUTO`의 잡음에 들어가지 않으므로 k에서도 뺀다. σ(`SKYSIG`)는 SExtractor 값 그대로다.
+  배경을 빼지 않고 재면 T18101 SkyMapper g의 k(1 FWHM)는 9.17로, 주입 가짜 pull 3.12의 약 3배였다(가짜 회수 0). 메시를 빼면 3.32다.
+  빈 원의 조건: 그 측정에서 가장 큰 원 안에 차영상 invalid 마스크·비유한·|값| < 1e-20 화소가 없다. 소스 마스크와 고리 배경은 쓰지 않는다.
+  측정은 두 번 따로 한다. 판정용은 차영상 FWHM_pix의 0.5·0.75·1.0배 반지름이다(FWHM은 합성곱 뒤 seeing, `SEEING_FWHM`과 같다; 빈 원 조건도 1.0 FWHM 원 기준).
+  헤더용은 카탈로그 원 개구 반지름이다(아래). 헤더용이 실패해도 판정용 k는 남는다.
+  소스별 k는 면적 min(`NPIX_AUTO`, π·FWHM_pix²)에서 세 판정용 반지름의 값을 면적에 대해 선형 보간한다(양끝은 끝값으로 고정: 0.5 FWHM 원보다 작은 면적은 그 값).
+  판정 k는 1 FWHM 면적에서 상한을 두므로 Kron 개구 잡음보다 몇–20 % 작다(k(10″)/k(1 FWHM) IMAGE 1.09–1.22, TEMPLATE 1.02–1.16; 완전도 쪽 보수적).
+  k < 1(빈 원 표본 오차, SExtractor σ와의 몇 % 차)은 판정에서 1로 둔다. 상관잡음은 개구 합의 분산을 줄이지 않기 때문이다. 카탈로그 `NOISE_RATIO`에는 잰 값을 그대로 둔다.
+  재지 못한 경우는 둘로 나뉜다.
+  ① 빈 원이 max(n // 4, 10) = 750개 미만이거나 측정 중 예외: 그 측정마다 `[Subtract] Warning` 한 줄을 남긴다. 판정용이면 k = 1(이전 판정, 카탈로그 `NOISE_RATIO` NaN),
+     헤더용이면 `NOISE_RATIO_<s>` = 1, `NOISE_RATIO_OK = F`이다. `SKYSIG`·`UL*SKY_*`는 차영상 σ로 쓰고 비는 1이며, `DIFNOISE`는 `PARTIAL` 또는 `NORATIO`다.
+     준비 단계(픽셀·마스크·메시 배경)의 예외 — 영상이 메시(기본 64 px)보다 작거나 `Background2D`가 실패한 경우 포함 — 면 두 측정 모두 재지 못하고 경고는 한 줄, `DIFNOISE`는 `NORATIO`다.
+  ② 차영상 카탈로그가 비었거나 `SKYSIG`가 유한·양수가 아님: 아무것도 재지 않는다(k = 1, 경고 한 줄). 헤더는 `DIFNOISE = 'SKIPPED'` 말고는 과학 값 그대로다.
+  합성곱 방향과 상관없이 모든 dia 작업에 적용한다. 역차분(`reverse_subtraction=True`, dia 기본은 꺼짐)도 자기 영상에서 k를 따로 재서 자기 판정에 쓴다.
+  음영상 검출(쌍극자 지우기)과 변광성 규칙은 SNR을 쓰지 않으므로 그대로다.
+  참고(요청 단계의 리더 측정, 이 코드의 결과가 아니다): 0.20.0 HiPS 시험의 `sub_` 78개에서 r = 5 px의 k 중앙값(메시 배경을 빼지 않은 값)은 TEMPLATE 1.21, IMAGE 2.7–9.2였다.
+  SNR / k(min(Kron 면적, r = 5 px 원)) > 5로 다시 고르면 IMAGE transient 16655 → 76, TEMPLATE 928 → 778이었고, SN2025pht는 30/30 남았고, SNR 5.4–5.8 소행성 검출 4건이 빠졌다.
+- 같은 조건에서 `sub_*` 헤더 깊이: `SKYSIG` = 차영상 카탈로그의 `SKYSIG`(SExtractor 전역 RMS).
+  `MAG_<s>` 열마다(apply_zp가 쓰는 열 중 `NPIX_<s>` 열과 헤더 `ZP_<s>`가 있는 것; `AUTO`·`APER`…`APER_6`) `NOISE_RATIO_<s>`는 원 개구(`APER*`)면 그 반지름에서 직접 잰 k이고, `AUTO`면 원 개구 값을 `NPIX_AUTO` 중앙값에서 면적 보간한 값이다(재지 못하면 1).
+  면적은 photcal의 평균과 달리 중앙값이다. 차영상 카탈로그에는 `NPIX_AUTO`가 4.5×10⁷ px까지 되는 잡동사니 검출이 섞여, 평균으로는 `UL*SKY_AUTO`가 0.20.0 헤더 대비 −2.0…+1.1 mag(차영상 16장) 흔들렸다. 원 개구 `NPIX_APER_k`는 상수라 평균과 같다.
+  `UL3SKY_<s>`·`UL5SKY_<s>` = `ZP_<s>` − 2.5 log10(n × `SKYSIG` × √median(`NPIX_<s>`) × `NOISE_RATIO_<s>`)로, 면적이 중앙값인 것 말고는 photcal(0.15.0)과 같은 식이다. convim `i`면 `ZP_<s>`는 0.14.0 이후의 합성곱 보정값이다.
+  이전에는 hotpants가 물려준 과학 영상 헤더 값 그대로였다(차영상의 σ·잡음비가 아니었다).
+  `sub_*.cat`·`.candidate`·`.transient`의 `UL3SKY_<s>`·`UL5SKY_<s>` 열은 새 `UL3_<s>`·`UL5_<s>` 열 + `ZP_<s>`가 되어 헤더 값과 같다. 이전 식은 SKYSIG × √mean(`NPIX`)였고 잡음비가 없었으며, `.candidate`·`.transient`는 자기 행의 평균 면적을 썼다.
+  dia 레시피가 `.cat`에 다시 거는 `apply_zp`도 같은 값을 낸다. `PhotometricCalibration.apply_zp` 자체는 바뀌지 않았다.
+- 비용: 차영상마다 메시 배경(`Background2D`) 한 번과 빈 원 측정 두 번(판정용·헤더용) 한다. 역차분을 켜면 그 영상에서 메시 배경과 판정용 측정을 한 번 더 한다.
+  차영상(61 Mpx)당 약 7–12 s다(합성 7.3–11.6 s, 대부분 메시 배경; 실제 원 개구 7개면 상한 쪽). dia job 시간은 run-to-run 흔들림(±20 s) 안이다.
+  메모리: 차영상 처리 중 약 +1 GB(리뷰 추정; job recipe RSS 최대 3.6 GB, 0.20.0 비교값 없음).
+  `sub_` 헤더를 한 번 더 쓴다(헤더만 제자리 갱신, `ScienceImage.write_header`).
+### 추가
+- `Subtract.find_transients(..., n_empty_apertures=None)`, `ImageMethod.DIA(..., n_empty_apertures=None)`(마지막 인자): 빈 원 수. `None`·0이면 꺼짐(이전과 같음).
+- `Subtract.select_transients(..., noise_ratio=None)`(마지막 인자): 소스별(또는 하나의) 잡음비. 주면 `SNR` 뒤에 `NOISE_RATIO`(값 그대로, NaN 유지)와 `SNR_CORR` = `SNR` / max(`NOISE_RATIO`, 1)(NaN은 1로 본다) 열을 넣는다.
+  판정(`SNR_CORR > snr_lower`)과 `FLAG_SNR`은 `SNR_CORR` 기준이라, `snr_lower` ≥ 0이면 고른 소스는 `None`일 때의 부분집합이다. `None`이면 열도 판정도 이전과 같다.
+- `sub_*.cat`·`.candidate`·`.transient` 열(켰을 때): `NOISE_RATIO`, `SNR_CORR`, `UL3_<s>`·`UL5_<s>`(기기 등급 한계, 모든 행 같은 값; forced `.circ.cat`의 `UL3/UL5_APER_k`와 같은 뜻).
+- `sub_*` 헤더 키(켰을 때, HIERARCH 포함): `SKYSIGSCI`, `NOISE_RATIOSCI_<s>`, `UL3SKYSCI_<s>`, `UL5SKYSCI_<s>`, `NOISE_RATIOSCI_OK`는 바꾸기 전의 과학 영상 값이다(`ZPSCI_*` 방식, 원래 키가 있을 때만).
+  `NOISE_RATIO_FWHM`은 반지름 FWHM 원의 k로, 소스별 k의 상한 면적이다(잰 때만 쓴다). `DIFNOISE`는 상태 키다(`ZPCONV`와 같은 방식):
+  `APPLIED`(판정용·헤더용 반지름을 모두 잼), `PARTIAL`(일부만; 빠진 쪽은 주석), `NORATIO`(아무것도 못 잼: k = 1, `SKYSIG`·UL은 차영상 σ와 비 1),
+  `SKIPPED`(차영상 카탈로그가 비었거나 `SKYSIG` 이상: 헤더는 과학 값 그대로, 이유는 주석).
+- `recipes.dia` 요약 열 `noise_ratio_fwhm`(맨 끝): `sub_` 헤더 `NOISE_RATIO_FWHM`. 재지 못했거나 꺼져 있으면 비어 있다(둘은 `sub_` 헤더 `DIFNOISE`로 구별한다). 기존 `noise_ratio`(대상 위치 10″ forced 개구의 잡음비)와는 다른 값이다.
+### 수정
+- `Subtract.find_transients(reverse_subtraction=True)`: 역차분에서 고른 소스가 0개일 때 `AttributeError: 'Subtract' object has no attribute 'print'`로 멈추던 것을 고쳤다(`self.helper.print`). 이제 메시지를 출력하고 계속한다.
+
 ## 0.20.0 (2026-12-19)
 파괴적 + 수치 변경. 사용처가 확인할 것:
 - master bias·dark·flat을 직접 넘기지 않는 보정은 이제 master 목록 `CALIBDATA_MASTERDIR/summary.ascii_fixed_width` 대신 **마스터 고르기 표**(JSON, 아래 「추가」)에서 master를 고른다.

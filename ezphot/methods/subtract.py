@@ -360,7 +360,8 @@ class Subtract:
                         verbose: bool = True,
                         visualize: bool = False,
                         exclude_coords: list = None,
-                        exclude_radius_arcsec: float = 10.0):
+                        exclude_radius_arcsec: float = 10.0,
+                        n_empty_apertures: int = None):
         """
         Find transients in the subtracted image.
         
@@ -434,6 +435,16 @@ class Subtract:
             Subtract.subtract). Hotpants picks the stamps itself (no -ssf list).
         exclude_radius_arcsec : float, optional
             Radius in arcsec around each exclude_coords position.
+        n_empty_apertures : int, optional
+            None (default) or 0: off, as before. A number (recipes: 3000): the correlated noise of each difference
+            image is measured in up to that many random empty circles, after subtracting the mesh background
+            SExtractor subtracts (BACK_SIZE, default 64 px; _difference_noise_ratio): the transient S/N cut becomes
+            SNR_CORR = SNR / max(k, 1) > 5 (select_transients noise_ratio; k per source at the area
+            min(NPIX_AUTO, pi FWHM_pix^2) from circles of 0.5-1 FWHM_pix, FWHM = the difference-image seeing), and
+            the sub_ header SKYSIG, UL3SKY_*/UL5SKY_* and NOISE_RATIO_* become the difference-image values (k measured
+            separately at the catalog apertures; science values kept as SKYSIGSCI, UL3SKYSCI_*, ...; status DIFNOISE),
+            with UL3_*/UL5_* catalog columns so that apply_zp gives the header depth. The reverse subtraction
+            measures the k of its own image for its S/N cut.
 
         Hotpants noise model per reference: -ig = EGAIN of the reprojected science, -tg = EGAIN of the reprojected
         reference, -tp = -SKYSIG_ref**2 x EGAIN_ref (the sky taken out of a sky-subtracted reference, in ADU), with
@@ -888,6 +899,19 @@ class Subtract:
                 visualize = visualize,
                 save_fig = False
             )
+            # Correlated noise of the difference image: per-source k for the S/N cut, sub_ header depth (n_empty_apertures)
+            noise_ratio = None
+            if n_empty_apertures:
+                noise_ratio = self._difference_noise_ratio(
+                    subtract_img = subframe_subtract_img,
+                    subtract_ivpmask = subframe_subtract_ivpmask,
+                    catalog = tbl_first,
+                    fwhm_pix = subtract_fwhm_pix,
+                    n_empty_apertures = n_empty_apertures,
+                    update_header = True,
+                    verbose = verbose)
+                if save:
+                    subframe_subtract_img.write_header(verbose = False)
             tbl_first.apply_zp(
                 target_img = subframe_subtract_img,
                 save = True,
@@ -916,6 +940,7 @@ class Subtract:
                 elongation_key = 'ELONGATION',
                 verbose = verbose,
                 save = save,
+                noise_ratio = noise_ratio,
             )
             
             candidate_catalog = selected_catalog.copy()
@@ -1026,6 +1051,17 @@ class Subtract:
                     visualize = visualize,
                     save_fig = False
                 )
+                # The k of this image for its S/N cut (no header: the image is removed below)
+                noise_ratio_reverse = None
+                if n_empty_apertures:
+                    noise_ratio_reverse = self._difference_noise_ratio(
+                        subtract_img = reverse_subframe_subtract_img,
+                        subtract_ivpmask = reverse_subframe_subtract_ivpmask,
+                        catalog = tbl_third,
+                        fwhm_pix = subtract_fwhm_pix,
+                        n_empty_apertures = n_empty_apertures,
+                        update_header = False,
+                        verbose = verbose)
             
                 # Step 6: Filter the table for significant sources
                 all_catalog, selected_catalog = self.select_transients(
@@ -1046,6 +1082,7 @@ class Subtract:
                     elongation_key = 'ELONGATION',
                     verbose = verbose,
                     save = False,
+                    noise_ratio = noise_ratio_reverse,
                 )
 
                 # Remove 
@@ -1063,7 +1100,7 @@ class Subtract:
                     matched_first, matched_third, unmatched_first = self.helper.cross_match(coord_first, coord_third, subtract_fwhm * 2)
                     candidate_catalog.data = candidate_catalog.data[unmatched_first]
                 else:
-                    self.print("No significant sources found in the third photometry step.", verbose)
+                    self.helper.print("No significant sources found in the third photometry step.", verbose)
                     pass
             
             # Variable source rejection. If variable, keep them as candidates. If not variable, keep them as transients.
@@ -1325,6 +1362,191 @@ class Subtract:
                           + ', '.join(f'{k} {v:+.4f}' for k, v in result['dzp'].items()), verbose)
         return result
 
+    def _difference_noise_ratio(self,
+                                subtract_img: ScienceImage,
+                                subtract_ivpmask: Mask,
+                                catalog: Catalog,
+                                fwhm_pix: float,
+                                n_empty_apertures: int,
+                                update_header: bool = True,
+                                verbose: bool = True) -> np.ndarray:
+        """
+        Correlated-noise ratio k of a difference image (find_transients n_empty_apertures). SNR = FLUX_AUTO /
+        FLUXERR_AUTO takes the SExtractor pixel sigma as white noise; the pixels of a difference image are correlated
+        (convolution, resampling), so aperture sums are noisier by k.
+        k(r) = AperturePhotometry._empty_aperture_ratios (no annulus) with the scalar sigma = SKYSIG of catalog
+        (SExtractor global rms of this image, unchanged) and up to n_empty_apertures random empty circles (fixed seed)
+        on the pixels of subtract_img (in memory) minus the mesh background SExtractor took out of FLUX_AUTO on this
+        image (target_bkg None): photutils Background2D with BACK_SIZE / BACK_FILTERSIZE of the image's SExtractor
+        configuration (default 64 / 3), 3-sigma clip and SExtractorBackground, so that background structure larger
+        than the mesh, not in the noise of FLUX_AUTO, stays out of k. Masked (mesh and circles): subtract_ivpmask,
+        non-finite and |value| < 1e-20 pixels. Two separate measurements, so
+        that a failure of the second keeps the first: the S/N cut at radius 0.5, 0.75 and 1.0 x fwhm_pix (empty =
+        no invalid pixel within 1.0 x fwhm_pix) and, with update_header, the header depth at the radii
+        sqrt(NPIX_APER_k / pi) of the catalog's circular apertures (empty within the largest of them).
+        Per source: k at the area min(NPIX_AUTO, pi fwhm_pix^2), linear in the area pi r^2 over the three PSF radii,
+        clamped at the ends (a larger Kron area gets the 1 FWHM value, a few to 20 per cent below the noise of its
+        aperture: k(10")/k(1 FWHM) 1.02-1.22 in injection tests, conservative for completeness; NaN for every source
+        when none of them is measured).
+        Not measured: fewer than max(n_empty_apertures // 4, 10) empty circles for a radius, or an error while
+        measuring (one printed warning per measurement); an error while preparing the pixels, mask or mesh background
+        (e.g. an image smaller than one mesh: nothing measured, one printed warning); no SKYSIG (empty catalog) or
+        SKYSIG not finite and positive (nothing measured, printed warning).
+        With update_header, for each MAG_<s> column apply_zp uses (not all 0) with an NPIX_<s> column, ZP_<s> in the
+        header of subtract_img and a positive median area A_s of NPIX_<s> (median, not mean: a few huge spurious
+        detections of a difference image move the mean NPIX_AUTO; NPIX_APER_k is constant), with k_s = the measured
+        value for MAG_APER* (circular) and, for the others (AUTO), the circular values interpolated in the area at A_s
+        (clamped; as photometric_calibration), 1 when not measured:
+        - catalog.data: UL3_<s> / UL5_<s> = -2.5 log10(3 / 5 x SKYSIG x sqrt(A_s) x k_s) (one value for all rows), so
+          that apply_zp gives UL3SKY_<s> / UL5SKY_<s> equal to the header values below;
+        - header (memory): SKYSIG = SKYSIG of catalog, NOISE_RATIO_<s> = k_s, UL3SKY_<s> / UL5SKY_<s> = ZP_<s> +
+          UL3_<s> / UL5_<s> (the depth of photometric_calibration with n_empty_apertures), NOISE_RATIO_OK = every
+          catalog aperture measured, NOISE_RATIO_FWHM = k at r = fwhm_pix (only when measured); the science values
+          they replace are kept as SKYSIGSCI, NOISE_RATIOSCI_<s>, UL3SKYSCI_<s>, UL5SKYSCI_<s> and NOISE_RATIOSCI_OK
+          (as ZPSCI_* in _convolved_science_zp). DIFNOISE = 'APPLIED' (every PSF radius and catalog aperture
+          measured), 'PARTIAL' (some; the missing ones in its comment) or 'NORATIO' (none: k = 1 for the S/N cut,
+          SKYSIG and depths of the difference image with ratio 1). Without SKYSIG the header is unchanged except
+          DIFNOISE = 'SKIPPED' (reason in its comment) and no UL3_/UL5_ column is added.
+        Writes no file; a measurement error does not raise.
+
+        Returns
+        -------
+        np.ndarray
+            k per row of catalog (NaN: not measured).
+        """
+        data = catalog.data
+        name = Path(str(subtract_img.path)).name
+        sigma = float(data['SKYSIG'][0]) if len(data) > 0 else np.nan
+        if not (np.isfinite(sigma) and sigma > 0):
+            reason = 'no SKYSIG (no source)' if len(data) == 0 else f'SKYSIG not finite/positive ({sigma:.3g})'
+            print(f"[Subtract] Warning: {name}: difference-image noise not measured ({reason}); transient S/N not "
+                  "corrected" + ("; header SKYSIG/UL3SKY/UL5SKY = science values" if update_header else ""), flush = True)
+            if update_header:
+                subtract_img.header['DIFNOISE'] = ('SKIPPED', reason[:46])
+            return np.full(len(data), np.nan)
+
+        header = subtract_img.header if update_header else None
+        mag_keys, areas = [], dict()   # magnitude columns of the header depth (as apply_zp) and their median areas
+        if update_header:
+            for mag_key in data.colnames:
+                npix_key, zp_key = mag_key.replace('MAG_', 'NPIX_'), mag_key.replace('MAG_', 'ZP_')
+                if (mag_key.startswith('MAG_') and not np.all(data[mag_key] == 0) and npix_key in data.colnames
+                        and zp_key in header):
+                    # median: a difference-image catalog holds a few huge spurious NPIX_AUTO (up to ~5e7 px) that move
+                    # the mean; NPIX_APER_k is one constant per column, so circular apertures are unaffected (NaN -> NaN)
+                    area = float(np.median(data[npix_key]))
+                    if np.isfinite(area) and area > 0:
+                        mag_keys.append(mag_key)
+                        areas[mag_key] = area
+        psf_factors = (0.5, 0.75, 1.0)
+        psf_radii = np.array([f * fwhm_pix for f in psf_factors])
+        area_cap = np.pi * psf_radii[-1]**2
+        circular = [k for k in mag_keys if k.startswith('MAG_APER')]
+        circular_radii = np.array([np.sqrt(areas[k] / np.pi) for k in circular])
+        n = int(n_empty_apertures)
+        try:   # a measurement error leaves k unmeasured (NaN) instead of failing the DIA
+            from astropy.stats import SigmaClip
+            from photutils.background import Background2D, SExtractorBackground
+            pixels = self.helper.to_native(subtract_img.data)
+            mask = ~np.isfinite(pixels) | ((pixels > -1e-20) & (pixels < 1e-20))   # as _empty_aperture_ratios
+            if subtract_ivpmask is not None:
+                mask |= np.asarray(subtract_ivpmask.data).astype(bool)
+            # The mesh background SExtractor takes out of FLUX_AUTO here (target_bkg None: BACK_TYPE AUTO, BACKPHOTO_TYPE
+            # GLOBAL, BACK_SIZE / BACK_FILTERSIZE of its configuration, '<size>' or '<width>,<height>'; if absent
+            # 64 / 3 as default.sexconfig): structure larger than the mesh is not in the noise of FLUX_AUTO
+            sexconfig = self.helper.load_config(subtract_img.config['SEX_CONFIG'])
+
+            def _mesh(key, default):   # SExtractor '<size>' or '<width>,<height>' -> (ny, nx)
+                values = [int(float(v)) for v in str(sexconfig.get(key, default)).split(',')]
+                return (values[-1], values[0])
+
+            box_size, filter_size = _mesh('BACK_SIZE', 64), _mesh('BACK_FILTERSIZE', 3)
+            if pixels.shape[0] < box_size[0] or pixels.shape[1] < box_size[1]:
+                raise ValueError(f'image {pixels.shape} smaller than the background mesh {box_size}')
+            background = Background2D(pixels, box_size, mask = mask, filter_size = filter_size,
+                                      sigma_clip = SigmaClip(sigma = 3.0), bkg_estimator = SExtractorBackground())
+            # NaN at the invalid pixels: they stay out of the empty circles after the subtraction
+            pixels = np.where(mask, np.nan, pixels - background.background)
+            del background
+            prepare_error = None
+        except Exception as e:
+            prepare_error = f'{type(e).__name__}: {e}'
+
+        def _measure(radii):   # (ratios, error text or None); NaN ratios when not measured
+            if len(radii) == 0:
+                return np.array([]), None
+            if prepare_error is not None:
+                return np.full(len(radii), np.nan), prepare_error
+            try:
+                return AperturePhotometry._empty_aperture_ratios(pixels, sigma, mask, radii, None, n), None
+            except Exception as e:
+                return np.full(len(radii), np.nan), f'{type(e).__name__}: {e}'
+
+        def _interp(area, radii, ratios):   # linear in pi r^2 over the measured radii, clamped; NaN when none measured
+            finite = np.isfinite(ratios)
+            if not finite.any():
+                return np.full(np.shape(area), np.nan)
+            nodes = np.pi * radii[finite]**2
+            order = np.argsort(nodes)
+            return np.interp(area, nodes[order], ratios[finite][order])
+
+        k_psf, error_psf = _measure(psf_radii)
+        k_circular, error_circular = _measure(circular_radii)
+        missing = []   # for the warnings and the DIFNOISE comment
+        if prepare_error is not None:   # pixels, mask or mesh background: nothing measured, one warning
+            print(f"[Subtract] Warning: {name}: difference-image noise not measured ({prepare_error}): transient S/N "
+                  "not corrected (k = 1)" + ("; header depth with ratio 1" if update_header else ""), flush = True)
+        for what, ratios, error, effect in (('PSF radii', k_psf, error_psf, 'transient S/N not corrected (k = 1)'),
+                                            ('catalog apertures', k_circular, error_circular, 'header depth with ratio 1')):
+            finite = np.isfinite(ratios)
+            if not finite.all():
+                missing.append(what if not finite.any() else f'some {what}')
+                if prepare_error is not None:
+                    continue
+                cause = error if error is not None else f'fewer than {max(n // 4, 10)} empty apertures'
+                print(f"[Subtract] Warning: {name}: difference-image noise at the {what} not measured "
+                      + (f"for some ({cause}): interpolated from the others" if finite.any() else f"({cause}): {effect}"),
+                      flush = True)
+
+        k_source = _interp(np.fmin(np.asarray(data['NPIX_AUTO'], dtype = float), area_cap), psf_radii, k_psf)
+        self.helper.print(f"{name}: difference-image noise ratio k (SKYSIG {sigma:.4g}) at r = "
+                          + ', '.join(f'{f:g}' for f in psf_factors) + ' FWHM: '
+                          + ', '.join(f'{k:.3f}' for k in k_psf), verbose)
+
+        if update_header:
+            def _keep_science(base, suffix = None):   # the science value replaced below, as ZPSCI_*
+                key = base if suffix is None else f'{base}_{suffix}'
+                if key in header:
+                    header[f'{base}SCI' if suffix is None else f'{base}SCI_{suffix}'] = (header[key], 'science value')
+            _keep_science('SKYSIG')
+            header['SKYSIG'] = (sigma, 'Global background noise in ADU')
+            measured_circular = dict(zip(circular, k_circular))
+            for mag_key in mag_keys:
+                suffix = mag_key[len('MAG_'):]
+                k_s = float(measured_circular[mag_key] if mag_key in measured_circular
+                            else _interp(areas[mag_key], circular_radii, k_circular))
+                ratio = k_s if np.isfinite(k_s) else 1.0
+                for base in ('NOISE_RATIO', 'UL3SKY', 'UL5SKY'):
+                    _keep_science(base, suffix)
+                header[f'NOISE_RATIO_{suffix}'] = ((ratio, "empty-aperture/SKYSIG noise") if np.isfinite(k_s)
+                                                   else (1.0, "not measured: ratio 1"))
+                zp = float(header[f'ZP_{suffix}'])
+                for n_sigma in (3, 5):
+                    ul = float(-2.5 * np.log10(n_sigma * sigma * np.sqrt(areas[mag_key]) * ratio))
+                    data[f'UL{n_sigma}_{suffix}'] = np.full(len(data), ul)
+                    header[f'UL{n_sigma}SKY_{suffix}'] = (zp + ul, f"{n_sigma}-sigma depth for {mag_key}")
+            _keep_science('NOISE_RATIO', 'OK')
+            header['NOISE_RATIO_OK'] = (bool(np.isfinite(k_circular).all()), "all NOISE_RATIO_* measured")
+            if np.isfinite(k_psf).any():
+                header['NOISE_RATIO_FWHM'] = (float(_interp(area_cap, psf_radii, k_psf)), 'k at r = 1 FWHM, S/N cut')
+            if not missing:
+                header['DIFNOISE'] = ('APPLIED', 'SKYSIG UL3SKY UL5SKY NOISE_RATIO: difference')
+            elif np.isfinite(k_psf).any() or np.isfinite(k_circular).any():
+                header['DIFNOISE'] = ('PARTIAL', ('not measured: ' + ', '.join(missing))[:46])
+            else:
+                header['DIFNOISE'] = ('NORATIO', 'no k measured: ratio 1, S/N not corrected')
+        return k_source
+
     def select_transients(self,
                             target_catalog: Catalog,
                             snr_lower: float = 5.0,
@@ -1342,7 +1564,8 @@ class Subtract:
                             classstar_key: str = 'CLASS_STAR',
                             elongation_key: str = 'ELONGATION',
                             verbose: bool = True,
-                            save: bool = True):
+                            save: bool = True,
+                            noise_ratio: Union[float, np.ndarray] = None):
         """
         Select valid sources from the catalog based on SNR, flags, class star, and elongation.
         
@@ -1382,6 +1605,14 @@ class Subtract:
             Whether to print verbose output.
         save : bool, optional
             Whether to save the catalog.
+        noise_ratio : float or array, optional
+            Measured / predicted noise of the flux error per source (one value or one per row of target_catalog;
+            find_transients n_empty_apertures). None (default): the S/N cut is on SNR, as before. Given: columns
+            NOISE_RATIO (the values as given, NaN kept) and SNR_CORR = SNR / max(NOISE_RATIO, 1) (NaN taken as 1:
+            correlated noise does not lower the variance of an aperture sum, a value below 1 is sampling noise) after
+            SNR, and the S/N cut (SNR_CORR > snr_lower) and FLAG_SNR are on SNR_CORR, so with snr_lower >= 0 the
+            selected sources are a subset of those with noise_ratio None. SNR (= flux / flux error) and the flux
+            error are unchanged.
 
         Returns
         -------
@@ -1391,11 +1622,17 @@ class Subtract:
         
         target_catalog_data = target_catalog.data
         target_catalog_data['SNR'] = target_catalog_data[flux_key] / target_catalog_data[fluxerr_key]
+        snr_key = 'SNR'
+        if noise_ratio is not None:
+            ratio = np.array(np.broadcast_to(np.asarray(noise_ratio, dtype = float), (len(target_catalog_data),)))
+            target_catalog_data['NOISE_RATIO'] = ratio
+            target_catalog_data['SNR_CORR'] = target_catalog_data['SNR'] / np.fmax(ratio, 1.0)   # fmax: NaN -> 1
+            snr_key = 'SNR_CORR'
         if fwhm_key.upper() == 'FWHM_WORLD':
             target_catalog_data['SEEING'] = target_catalog_data['FWHM_WORLD'] * 3600
             fwhm_key = 'SEEING'
         
-        snr_lower_idx = (target_catalog_data['SNR'] > snr_lower)
+        snr_lower_idx = (target_catalog_data[snr_key] > snr_lower)
         fwhm_lower_idx = (target_catalog_data[fwhm_key] > fwhm_lower)
         fwhm_upper_idx = (target_catalog_data[fwhm_key] < fwhm_upper)
         flag_upper_idx = (target_catalog_data[flag_key] < flag_upper)
@@ -1418,7 +1655,7 @@ class Subtract:
         
         if verbose:
             self.helper.print(f"Filtering sources based on criteria:", verbose)
-            self.helper.print(f"SNR > {snr_lower}: {np.sum(snr_lower_idx)}", verbose)
+            self.helper.print(f"{snr_key} > {snr_lower}: {np.sum(snr_lower_idx)}", verbose)
             self.helper.print(f"{fwhm_key} > {fwhm_lower} and FWHM < {fwhm_upper}: {np.sum(fwhm_lower_idx & fwhm_upper_idx)}", verbose)
             self.helper.print(f"{flag_key} < {flag_upper}: {np.sum(flag_upper_idx)}", verbose)
             self.helper.print(f"{maskflag_key} < {maskflag_upper}: {np.sum(maskflag_upper_idx)}", verbose)

@@ -17,8 +17,11 @@ reference path, difference image, number of candidates/transients and, if ra/dec
 target's forced MAGSKY/MAGERR/ZPERR/UL5SKY in the 10" aperture (*_APER_3) on the difference image (local annulus
 background, empirical noise ratio and host Poisson term as forced_photometry does on sub_ images; a difference image
 without a finite ZP_APER_3 fails at step apply_zp; a target not on the difference image leaves them empty and the
-row as it is), then ra, dec, noise_ratio, host_source and the normalisation QA
-columns (_norm_qa; they change no value and no success). An image that cannot be opened fails at step load.
+row as it is), then ra, dec, noise_ratio, host_source, the normalisation QA
+columns (_norm_qa; they change no value and no success) and noise_ratio_fwhm (correlated-noise ratio k of the difference
+image in a circle of radius FWHM, sub_ header NOISE_RATIO_FWHM: the candidate S/N cut is SNR / max(k, 1) > 5 with k
+at min(Kron area, that circle); empty when not measured or config['dia'] n_empty_apertures is None, told apart by the
+sub_ header DIFNOISE; not the same as noise_ratio, the 10" forced-photometry ratio). An image that cannot be opened fails at step load.
 While it runs, <out>.progress.json next to the summary counts the finished images (read by recipes.status).
 
 Python:
@@ -75,6 +78,7 @@ def _row(path, ra=None, dec=None) -> dict:
                n_candidates=None, n_transients=None)
     row.update(dict.fromkeys(FORCED_KEYS), ra=ra, dec=dec)
     row.update(dict.fromkeys(NOISE_KEYS), **dict.fromkeys(NORM_KEYS))
+    row['noise_ratio_fwhm'] = None
     return row
 
 
@@ -215,6 +219,8 @@ def dia_image(target_img: ScienceImage,
             print(f"[dia] no {refcat.name}: no sci_ reference stars for forced_photometry --psf on {sub.name}", flush=True)
         row['n_candidates'] = candidate_catalog.nsources if candidate_catalog is not None else 0
         row['n_transients'] = transient_catalog.nsources if transient_catalog is not None else 0
+        noise_ratio_fwhm = subtracted_img.header.get('NOISE_RATIO_FWHM')   # k of the S/N cut (config dia n_empty_apertures)
+        row['noise_ratio_fwhm'] = float(noise_ratio_fwhm) if noise_ratio_fwhm is not None else None
         row.update(_norm_qa(target_img, reference_img, subtracted_img))
         if all_catalogs[0] is not None:
             row['step'] = 'apply_zp'

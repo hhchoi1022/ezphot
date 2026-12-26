@@ -114,7 +114,9 @@ dia_image(target_img, ra=None, dec=None, reference=None, config=None, clear=True
 - 열: `path`(science 영상), `telname`, `filter`, `obsdate`, `exptime`, `success`, `step`, `error`, `reference`, `subtracted`(차영상 `sub_<name>`),
   `n_candidates`, `n_transients`, `ra`/`dec`를 주면 차영상 forced 값 `MAGSKY_APER_3`, `MAGERR_APER_3`, `ZPERR_APER_3`, `UL5SKY_APER_3`,
   그 뒤에 `ra`, `dec`(넘긴 좌표, 없으면 빈 칸), `noise_ratio`, `host_source`(forced_photometry와 같은 뜻, forced를 하지 않으면 빈 칸),
-  정규화 QA 열 `norm_resid`, `norm_resid_n`, `norm_resid_mad`, `ksum`, `ksum_exp`, `ksum_ratio`, `norm_flag`(아래).
+  정규화 QA 열 `norm_resid`, `norm_resid_n`, `norm_resid_mad`, `ksum`, `ksum_exp`, `ksum_ratio`, `norm_flag`(아래),
+  Unreleased부터 맨 끝에 `noise_ratio_fwhm`(차영상 상관잡음비 k의 반지름 FWHM 원 값 = `sub_` 헤더 `NOISE_RATIO_FWHM`, 아래; 빈 칸 = 꺼짐(`config['dia']['n_empty_apertures']` None·0)
+  또는 재지 못함 — 둘은 `sub_` 헤더 `DIFNOISE`로 구별; `noise_ratio`(타겟 10″ forced 구멍의 비)와 다른 값).
   `telname`·`filter`·`obsdate`·`exptime`은 science 영상 헤더 값이다(차영상 헤더의 `MJD-OBS`는 쓰지 않는다).
 - 차영상 forced는 forced_photometry의 `forced_image(<sub_ 영상>, ra, dec, 'header', {forced_photometry, forced_photometry_sub 섹션})`와 같다:
   카탈로그 `sub_<name>.fits.circ.cat`(4절), ZP는 차영상 헤더(science 영상 헤더에서 이어짐)의 `ZP_APER_k`, 국소 배경·오차는 forced_photometry의 차영상 규칙(3절).
@@ -125,6 +127,22 @@ dia_image(target_img, ra=None, dec=None, reference=None, config=None, clear=True
   중앙값 비가 [0.5, 1.05] 밖이면 그 구멍만 보정하지 않고(science ZP 유지, 그 구멍의 `ZPSCI_`/`DZPCONV_` 카드 없음) 경고 한 줄; 측정 중 오류도 `SKIPPED`로 남고 DIA는 계속한다.
   그래서 IMAGE 차영상의 `sub_*.cat`·`.candidate`·forced `MAGSKY_APER_k`가 전보다 밝다(10″에서 보통 수–수십 mmag). convim `t`(TEMPLATE)는 그대로.
   0.13.x 이하가 만든 `sub_`(헤더에 `ZPCONV` 없음)는 보정되지 않은 science ZP다.
+  Unreleased부터 `config['dia']['n_empty_apertures']`(기본 3000)이면 DIA가 차영상마다 화소 상관잡음비 k를 잰다(`Subtract.find_transients` docstring).
+  k = SExtractor 내부 배경과 같은 메시 배경(SExtractor 설정의 메시, 기본 64 px)을 뺀 차영상 픽셀에서 무작위 빈 원 합의 4σ 클립 std / (`SKYSIG` × √면적)이고, `SKYSIG`는 차영상 SExtractor 전역 RMS다.
+  메시 배경은 photutils `Background2D`(그 영상의 SExtractor 설정 `BACK_SIZE`·`BACK_FILTERSIZE`, 기본 64·3, 3σ 클립, `SExtractorBackground`; SExtractor와 달리 무효 화소는 메시에서 뺀다)이고, 메시보다 큰 배경 구조는 `FLUX_AUTO`처럼 k에도 들어가지 않는다.
+  빈 원은 invalid 마스크·비유한·hotpants 채움값이 없는 곳이며 소스 마스크는 쓰지 않는다. 판정용과 헤더용을 따로 잰다.
+  후보 판정: `SNR > 5` 대신 `SNR_CORR = SNR / max(k, 1) > 5`이다. k는 반지름 0.5·0.75·1.0 FWHM 원(차영상 seeing)에서 잰 값을 소스마다 면적 min(Kron 면적 `NPIX_AUTO`, π FWHM²)에서 보간한 값이고, 재지 못하면 1이다.
+  `sub_*.cat`·`.candidate`·`.transient`에 `NOISE_RATIO`(잰 k, NaN 그대로)·`SNR_CORR` 열이 붙고, `FLAG_SNR`은 `SNR_CORR` 기준이다. `SNR`·`FLUXERR_AUTO`·`MAGERR_*`는 그대로다.
+  그래서 `n_candidates`·`n_transients`가 줄고, 후보는 꺼짐일 때의 부분집합이다. 예외: `reverse_subtraction`을 켜면 역차분 후보가 줄어 정방향 후보를 덜 지운다.
+  차영상 헤더(전에는 science 값의 복사): `SKYSIG`가 차영상 화소 σ로 바뀐다. 개구 잡음은 `SKYSIG` × √A × `NOISE_RATIO_<s>`다(`SKYSIG`만 쓰면 IMAGE 방향에서 잡음을 k배 작게 본다).
+  `NOISE_RATIO_<s>`는 카탈로그 원 구멍에서 직접 잰 k(`AUTO`는 중앙값 Kron 면적에서 면적 보간, 재지 못하면 1)이다.
+  `UL3SKY_<s>`·`UL5SKY_<s>` = `ZP_<s>` − 2.5 log10(n × `SKYSIG` × √median(`NPIX_<s>`) × `NOISE_RATIO_<s>`)이고(photcal과 같은 식이되 면적은 중앙값), `NOISE_RATIO_OK`도 차영상 값이다.
+  `AUTO` 깊이의 면적은 `NPIX_AUTO` 중앙값이다(차영상 카탈로그의 거대한 잡동사니 검출이 평균을 흔든다). 원 구멍 `NPIX_APER_k`는 상수라 평균과 같다.
+  원래 값은 `SKYSIGSCI`, `NOISE_RATIOSCI_<s>`, `UL3SKYSCI_<s>`, `UL5SKYSCI_<s>`, `NOISE_RATIOSCI_OK`에 남는다(원래 키가 있을 때만).
+  `sub_*.cat`·`.candidate`·`.transient`에는 `UL3_<s>`·`UL5_<s>`(ZP 전 한계 등급) 열이 붙어, `UL3SKY_<s>`·`UL5SKY_<s>` 열이 헤더 값과 같다. `NOISE_RATIO_FWHM`은 반지름 FWHM 원의 k다(잰 때만).
+  상태는 `DIFNOISE`다: `APPLIED`(모두 잼) | `PARTIAL`(일부, 빠진 쪽은 주석) | `NORATIO`(아무것도 못 잼: k = 1, `SKYSIG`·UL은 차영상 σ와 비 1) | `SKIPPED`(차영상 카탈로그가 비었거나 `SKYSIG` 이상: 헤더는 science 값 그대로, 이유는 주석).
+  못 잰 측정마다 경고 한 줄을 남기고 DIA는 계속한다. 메시 배경을 만들지 못하면(영상이 메시보다 작거나 `Background2D` 실패) 경고 한 줄과 `NORATIO`다.
+  `DIFNOISE`가 없는 `sub_`(꺼짐 또는 이전 판)의 `SKYSIG`·`UL*SKY_*`·`NOISE_RATIO_*`는 science 값의 복사다. dia 타겟 forced 값은 이 헤더 값을 읽지 않으므로 그대로다.
   `ra`/`dec`를 주었는데 차영상 헤더에 유한한 `ZP_APER_3`가 없으면 그 행은 `success=False`, `step='apply_zp'`이고 값 열은 비어 있다(0.7.12까지는 성공에
   빈 값; `ra`/`dec` 없이 돌리면 ZP를 보지 않아 그대로 성공).
   forced의 다른 실패는 `step='forced_photometry'`(그 오류 문구 그대로). 차영상 전체 카탈로그의 `apply_zp`가 실패해도 `step='apply_zp'`다.

@@ -1451,7 +1451,9 @@ class ImageMethod:
             visualize: bool = False,
             # Positions (ra, dec in deg) kept out of the hotpants stamps, radius in arcsec (Subtract.find_transients)
             exclude_coords: list = None,
-            exclude_radius_arcsec: float = 10.0
+            exclude_radius_arcsec: float = 10.0,
+            # Empty circles for the difference-image noise ratio (S/N cut, sub_ header depth); None: off (find_transients)
+            n_empty_apertures: int = None
             ):
         
         from ezphot.methods import Subtract
@@ -1498,5 +1500,6 @@ class ImageMethod:
             visualize = visualize,
             exclude_coords = exclude_coords,
             exclude_radius_arcsec = exclude_radius_arcsec,
+            n_empty_apertures = n_empty_apertures,
         )
         return result
