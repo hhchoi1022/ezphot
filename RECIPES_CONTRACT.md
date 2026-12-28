@@ -62,9 +62,11 @@ process_image(target_img, ra=None, dec=None, do_preprocess=False, do_platesolve=
   `step='correct_bdf'`, `error='<status>: <이유들>'`(예외 이름 없이, 이유는 `; `로 잇는다)이고 보정 영상을 쓰지 않는다. `waiting`은 표가 갱신된 뒤 다시 처리할 대상이다.
   처리 영상 헤더 `MMAPFILE`·`MMAPMD5`·`BIASDAYS`·`DARKDAYS`·`FLATDAYS`·`DARKFLAG`·`FLATFLAG`·`MCAMERA`(`ImageMethod.correct_bdf` 참고). summary 열은 그대로다.
   0.20.0에서 `dark_exptime_fallback`(`--dark-fallback`)·`master_max_days`(`--master-max-days`)는 없어졌다(master summary 검색과 함께).
-- `linearity`(CLI `--no-linearity`로 끔): `do_preprocess`일 때 `correct_bdf`의 7DT 선형성 보정(기본 켬). 7DT·`GAIN` 2750·1x1이고 카메라(raw `CAM_ID`,
-  없으면 master bias 파일명의 `_C<id>`)가 패키지 표에 있는 프레임만 dark 빼기 뒤·flat 나누기 앞에 r(raw − bias)로 나눈다. 다른 프레임과 `--preprocess` 없는 실행은 그대로다.
-  처리 영상 헤더 `LINCOR`(적용 여부)·`LINCAM`·`LINSRC`·`LINBCAM`·`LINTAB`·`LINWHY`(`Preprocess.correct_bdf` 참고). summary 열은 그대로다.
+- `linearity`(CLI `--linearity-function {last,calibration}`, 기본 `last`; `--no-linearity`로 끔, 둘 다 주면 끔): `do_preprocess`일 때 `correct_bdf`의 7DT 선형성 보정.
+  `True`·`'last'`(기본) = LAST 함수(모든 카메라에 하나, 7DT·`GAIN` 2750·1x1 프레임 전부), `'calibration'` = 카메라별 표(카메라 = raw `CAM_ID`,
+  없으면 master bias 파일명의 `_C<id>`; 표에 있는 카메라만), `False` = 끔, 그 밖의 값은 그 영상이 `step='correct_bdf'`, `error='ValueError: …'`로 실패.
+  dark 빼기 뒤·flat 나누기 앞에 r(raw − bias)로 나눈다. 다른 프레임과 `--preprocess` 없는 실행은 그대로다(0.21.0부터 기본이 LAST).
+  처리 영상 헤더 `LINCOR`(적용 여부)·`LINCAM`·`LINSRC`·`LINBCAM`·`LINFUNC`(`last`/`calibration`)·`LINTAB`·`LINWHY`(`Preprocess.correct_bdf` 참고). summary 열은 그대로다.
 - 열: `path`(마지막으로 다룬 영상 = 이후 레시피가 읽는 영상), `raw_path`(입력), `telname`, `filter`, `obsdate`, `exptime`, `success`, `step`, `error`,
   `n_ref`(ZP 기준성 수), 헤더 값 `SEEING`, `ELLIP`, `SKYVAL`, `SKYSIG`, `ZP_APER_3`, `ZPERR_APER_3`, `UL5SKY_APER_3`, `K_COLOR_APER_3_g-r`.
   다음 릴리스부터 `UL5SKY_APER_3`은 SKYSIG × √면적에 같은 영상의 빈 구멍 3000개로 잰 잡음비 `NOISE_RATIO_APER_3`(헤더·`.cat` 열)를 곱한 잡음으로 계산한다.

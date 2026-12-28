@@ -153,7 +153,7 @@ class ImageMethod:
                     save: bool = False,
                     verbose: bool = True,
                     *,
-                    linearity: bool = True,
+                    linearity: Union[bool, str] = True,
                     master_map: str = None
                     ):
         """
@@ -174,9 +174,11 @@ class ImageMethod:
             The flat image to correct bias, dark, and flat. None = from the master map.
         save : bool, optional
             Whether to save the corrected image.
-        linearity : bool, optional
-            7DT linearity correction between the dark subtraction and the flat division (default True; only 7DT GAIN 2750
-            1x1 frames of a camera in the table, header LINCOR etc.; see Preprocess.correct_bdf).
+        linearity : bool or str, optional
+            7DT linearity correction between the dark subtraction and the flat division: True or 'last' (default) = the
+            LAST function (every 7DT GAIN 2750 1x1 frame), 'calibration' = the per-camera table (only 7DT GAIN 2750 1x1
+            frames of a camera in the table), False = off; other values raise ValueError. Header LINCOR, LINFUNC etc.;
+            see Preprocess.correct_bdf.
         master_map : str or Path, optional
             The master map JSON for the masters not given. None = config CALIBDATA_MASTERMAP (ValueError when not set).
             Header: MMAPFILE (map file name), MMAPMD5, BIASDAYS / DARKDAYS / FLATDAYS (master night - frame night, masters

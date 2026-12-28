@@ -18,13 +18,16 @@ Python:
 
 CLI (images are found with DataBrowser('scidata') unless --paths is given):
     python -m ezphot.recipes.process_images --objname EG21 --observatory 7DT --filter m400 \
-        --ra 76.3 --dec -68.0 --n-proc 4 [--no-platesolve] [--preprocess [--master-map map.json] [--no-linearity]] \
-        [--out summary.csv]
+        --ra 76.3 --dec -68.0 --n-proc 4 [--no-platesolve] \
+        [--preprocess [--master-map map.json] [--linearity-function {last,calibration}] [--no-linearity]] [--out summary.csv]
     --master-map : with --preprocess, the master map JSON that gives each frame its master bias, dark and flat
     (default: config CALIBDATA_MASTERMAP; see ezphot.methods.mastermap). A frame the map does not give masters for
     fails with step 'correct_bdf' and error '<status>: <reasons>' (status excluded / waiting / error).
-    --no-linearity : with --preprocess, skip the 7DT linearity correction of correct_bdf (default on; applied only to 7DT
-    GAIN 2750 1x1 frames of a camera in the table, see Preprocess.correct_bdf).
+    --linearity-function : with --preprocess, the 7DT linearity function of correct_bdf: last (default; every 7DT
+    GAIN 2750 1x1 frame) or calibration (the per-camera table; only 7DT GAIN 2750 1x1 frames of a camera in it),
+    see Preprocess.correct_bdf.
+    --no-linearity : with --preprocess, skip the 7DT linearity correction of correct_bdf (default on; overrides
+    --linearity-function).
     --no-figures : skip process_images' own diagnostic PNGs (sourcemask, bkgmap, bkgrms,
     photcal refcat/zp_mag/zp_color/zp_2d) for speed. Measured values are unchanged. The visualize gallery's
     background and ZP Calibration cells are empty unless PNGs from an earlier run remain (they are not deleted);
@@ -80,14 +83,14 @@ def process_image(target_img: ScienceImage,
                   clear: bool = True,
                   bkgrms: Errormap = None,
                   *,
-                  linearity: bool = True,
+                  linearity: Union[bool, str] = True,
                   master_map: Union[str, Path] = None) -> dict:
     """Run the chain on one image. Never raises; returns a summary row with success/error.
 
     mag_faint_shift : added to the per-filter reference-star faint limit (mag_upper), e.g. 1.5
     to include fainter stars in the ZP fit and the ZP figures.
     bkgrms : use this error map instead of calculating one (stacks keep the propagated bkgrms).
-    linearity : passed to correct_bdf (do_preprocess only): 7DT linearity correction.
+    linearity : passed to correct_bdf (do_preprocess only): 7DT linearity correction (True / 'last', 'calibration', False).
     master_map : passed to correct_bdf (do_preprocess only): master map JSON (None = config CALIBDATA_MASTERMAP).
     """
     cfg = _config(config)
@@ -182,7 +185,7 @@ def process_images(images: Union[ImageSet, List[ScienceImage]],
                    out: Union[str, Path] = None,
                    verbose: bool = True,
                    *,
-                   linearity: bool = True,
+                   linearity: Union[bool, str] = True,
                    master_map: Union[str, Path] = None) -> pd.DataFrame:
     """Run process_image over an ImageSet / list and return (and save) the summary table."""
     imgs = list(images.target_images) if isinstance(images, ImageSet) else list(images)
@@ -236,8 +239,12 @@ def main(argv=None):
     ap.add_argument('--master-map',
                     help='with --preprocess: master map JSON of the master bias, dark and flat '
                          '(default: config CALIBDATA_MASTERMAP)')
+    ap.add_argument('--linearity-function', choices=('last', 'calibration'), default='last',
+                    help='with --preprocess: 7DT linearity function of correct_bdf, last (default) or calibration '
+                         '(per-camera table)')
     ap.add_argument('--no-linearity', action='store_true',
-                    help='with --preprocess: skip the 7DT linearity correction of correct_bdf (default on)')
+                    help='with --preprocess: skip the 7DT linearity correction of correct_bdf (default on; '
+                         'overrides --linearity-function)')
     ap.add_argument('--no-platesolve', action='store_true')
     ap.add_argument('--no-figures', action='store_true', help='do not save the diagnostic PNGs (faster)')
     ap.add_argument('--faint-shift', type=float, default=0.0,
@@ -253,7 +260,8 @@ def main(argv=None):
     config = {s: {'save_fig': False} for s in FIGURE_CONFIG_KEYS} if a.no_figures else None
     summary = process_images(imgs, ra=a.ra, dec=a.dec, do_preprocess=a.preprocess,
                              do_platesolve=not a.no_platesolve, config=config, mag_faint_shift=a.faint_shift,
-                             n_proc=a.n_proc, out=a.out, linearity=not a.no_linearity, master_map=a.master_map)
+                             n_proc=a.n_proc, out=a.out,
+                             linearity=False if a.no_linearity else a.linearity_function, master_map=a.master_map)
     return 0 if summary['success'].all() else 1
 
 

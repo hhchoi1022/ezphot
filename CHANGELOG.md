@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.21.0 (2026-12-28)
+수치 변경 + 호환 추가 + 작은 파괴적 변경 1건. 사용처가 확인할 것:
+- `correct_bdf`(`process_images --preprocess`, `ImageMethod.correct_bdf`, `Preprocess.correct_bdf`)의 7DT 선형성 보정 **기본 함수가 카메라별 표에서 LAST 함수로 바뀐다**.
+  기본 호출(`linearity=True`, `--preprocess`만)로 만든 7DT `GAIN` 2750·1x1 처리 영상의 화소가 0.19.0–0.20.0과 다르다. 0.19.0–0.20.0 결과는 `linearity='calibration'`(CLI `--linearity-function calibration`),
+  0.18.0 이하 결과는 지금처럼 `linearity=False`(`--no-linearity`)다.
+- 0.19.0–0.20.0에서 보정되지 않던 7DT `GAIN` 2750·1x1 프레임 — 카메라가 표에 없는 구형 카메라(2023–2025 C30002·C30006·C36666·C30193 등)와 카메라 ID를 정하지 못한 프레임 — 이
+  기본 호출에서 **처음으로 보정된다**(`LINCOR = T`, `LINFUNC = 'last'`). 이 프레임들은 0.18.0 이하·0.19.0·0.20.0 어느 판의 기본 결과와도 다르다.
+  이 프레임들에 대한 측광 근거는 없다(아래 「수치 변경」의 근거).
+- `Preprocess.correct_bdf`를 직접 부르는 스크립트(`ezphot/analysis`의 7DT 전처리 스크립트 포함, 수정하지 않음)도 다음 실행부터 LAST로 보정한다.
+- 입력 헤더에 `LINCOR = T`가 있는 영상은 어느 함수를 요청해도 다시 보정하지 않는다(0.19.0 정책 그대로). 그래서 0.19.0–0.20.0으로 이미 만든 처리 영상을 입력으로 다시 돌리면
+  카메라별 보정이 그대로 남는다. 두 함수로 만든 영상·사이드카를 섞어 비교·스택·차영상하지 않는다: `LINFUNC`로 가르고, `LINCOR = T`인데 `LINFUNC`가 없으면
+  0.19.0–0.20.0의 카메라별 표(`LINTAB = e065e390…c9e6`)다.
+- 전처리 없이 이미 처리된 영상에서 시작하는 레시피(`--preprocess` 없는 process_images, stack, dia, forced_photometry, target_photometry, qa, visualize)와
+  baseline(`tests/baseline/T05785`·`T10796`, `--preprocess` 없이 만든 요약)은 바뀌지 않는다. 7DT가 아니거나 7DT LOW·2x2인 프레임은 이전처럼 보정하지 않는다.
+### 파괴적
+- `linearity` 인자(`Preprocess.correct_bdf`, `ImageMethod.correct_bdf`, `process_image`, `process_images`): `True`·`False`·`'last'`·`'calibration'` 밖의 값
+  (`None`, `0`·`1`, `''`, 다른 문자열)은 `ValueError`다(레시피에서는 그 영상이 `step='correct_bdf'`로 실패). 0.19.0–0.20.0은 참·거짓으로만 읽어 `None`·`0`이 끔, `1`이 켬이었다.
+  numpy bool은 bool로 받는다. deprecation 기간 없이 바로 바꾼다: `None`을 끔이나 기본으로 조용히 해석하지 않기 위해서다.
+### 수치 변경
+- `Preprocess.correct_bdf`·`ImageMethod.correct_bdf`·`process_image`·`process_images`: `linearity=True`(기본)의 뜻이 카메라별 표 → **LAST 함수**. 보정 자리와 L은 0.19.0과 같다
+  (dark 빼기 뒤·flat 나누기 앞, 화소마다 ÷ r(L), L = raw − master bias [ADU], dark 포함, flat 전).
+  - LAST 함수: Calibration이 디지털화한 Ofek et al. 2023(LAST) Fig. 12의 점 172개(L 25.7–55 726 ADU, 같은 L에 다른 값이 있는 점 47쌍)를 패키지 데이터
+    `ezphot/methods/data/last_fig12_digitized.csv`(원자료 그대로, sha256 `bcaab4b3b25b5c8ce9d98d0b34ade1d405a6bfdea58cd255b587a0610a260c7f`)로 넣고, 코드에서
+    파일 순서(L 오름차순, 같은 L은 파일 순서)로 Savitzky–Golay 1차·길이 5 평활(점마다 앞뒤 5점의 직선, 양 끝 두 점은 안쪽 5점) → log10 L에서 직선 보간,
+    마지막 점 위는 끝값, 첫 점(25.7 ADU) 아래는 처음 두 평활 점의 log10 L 기울기로 직선 연장, L < 1 ADU(0·음수 포함)는 1 ADU 값, NaN은 NaN →
+    1 000–5 000 ADU 로그 간격 30점 평균이 1이 되게 나눈다(정규화 상수 1.00157; 상수 몫은 ZP로 들어간다). 프로세스마다 처음 쓸 때 한 번 읽고, sha256이 다르면 `ValueError`(그 프레임의 `correct_bdf` 실패)다.
+    모든 카메라에 같은 함수다. 카메라 교정 자료가 아니라 다른 망원경(LAST) 검출기의 함수를 쓴다는 점에 유의한다.
+  - 값: r_LAST(1, 3, 10, 30, 100, 300, 10 000 ADU) = 0.9480, 0.9566, 0.9660, 0.9746, 0.9920, 1.0046, 0.9984. 그래서 화소 값이 (보정하지 않은 값 대비) L ≤ 1 ADU에서 +5.5 %, 3 ADU +4.5 %, 10 ADU +3.5 %,
+    30 ADU +2.6 %, 100 ADU +0.8 %, 300 ADU −0.5 %, 10 000 ADU +0.2 % 바뀐다. 0.19.0–0.20.0 카메라별 표(r(3.16) 0.83–0.92, r(10) 0.88–0.94, r(100) 0.98–1.00)보다
+    어두운 쪽 보정이 작고 완만하며, 50–300 ADU에서 덜 가파르게 오른다.
+  - 적용 조건: 7DT(`telinfo` telescope) and `GAIN == 2750` and binning 1 — 0.19.0 조건에서 "카메라가 표에 있음"을 뺐다. 카메라 ID가 없어도 보정한다.
+  - 근거(분석, 이 변경 전; ezphot 실행 아님): 7DT 단일 프레임 236장, 10″ 개구, 배경 10σ. G 16.5–17.5 고립 별(30″ 고립·Gaia G 기준)의 ZP − 영상 ZP를 하늘 준위
+    < 10 / 10–15 / 15–25 / 25–40 / 40–100 / ≥ 100 ADU 구간별로 보면 보정 안 함 −18 / −19 / −10 / −5 / +0.5 / +4, 0.19.0 카메라별 함수 +17 / −1 / −3 / −6 / −10 / +1,
+    LAST +2 / −5 / 0 / +1 / −4 / +1 mmag이고, 영상 사이 흩어짐(pull σ)은 카메라별 1.45 → LAST 1.27이다. 밝은 별 ZP 산포는 두 함수가 같다(ZP 기준성 σ 카메라별 19.5, LAST 19.8 mmag).
+    LAST 값은 다시 측광하지 않고 두 함수의 화소별 차이 영상으로 예측했다(같은 방법으로 카메라별 함수의 결과를 예측하면 실측과 하늘 구간 평균 1 mmag 안).
+    카메라별 함수의 하늘 < 10 ADU 과보정(+17)과 25–100 ADU의 −6…−10이 LAST에서 거의 없어지고, 하늘 10–15 ADU에서 −5(파랑 필터 제외 −8) mmag가 남는다.
+    하늘 < 10 ADU 구간은 9장(그중 8장이 파랑 필터)이라 그 크기가 불확실하다.
+    근거 분석의 카메라는 C31xxx뿐이라 구형 카메라 프레임은 들어 있지 않다(구형 카메라는 V3a 1장으로 화소 변화만 확인).
+  - 영향 크기(`correct_bdf` 경로 실측): 0.21.0만으로는 격리 검증하지 않았다(바로 다음 0.22.0에서 기본 함수가 다시 바뀌어, 함수 선택·적용 경로는 0.22.0 검증에서 함께 본다).
+### 추가
+- `linearity` 인자(`Preprocess.correct_bdf`, `ImageMethod.correct_bdf`, `process_image`, `process_images`)가 문자열도 받는다: `True`·`'last'` = LAST, `'calibration'` = 0.19.0–0.20.0의
+  카메라별 표(적용 조건·카메라 결정·경고·헤더 카드가 0.20.0과 같고 `LINFUNC = 'calibration'`만 더 붙는다(`LINCOR = T` 입력 경고 문구는 아래처럼 바뀜); 화소는 0.20.0 기본과 같다), `False` = 끔.
+  그 밖의 값은 `ValueError`(위 「파괴적」).
+- 문자열 값을 넘기는 사용처는 ezphot ≥ 0.21.0을 요구할 것: 0.21.0 미만(0.19.0–0.20.0)은 문자열을 참으로 읽으므로 `'last'`가 조용히 카메라별 함수가 된다.
+- CLI `process_images --linearity-function {last,calibration}`(`--preprocess`와 함께, 기본 `last`). `--no-linearity`를 함께 주면 끔이 우선한다. summary CSV 열·종료 코드는 그대로다. `RECIPES_CONTRACT.md` 갱신.
+- 처리 영상 헤더 `LINFUNC`(`'last'` 또는 `'calibration'`, 보정했을 때만). `LINTAB` = 쓴 함수 파일의 sha256(LAST는 위 CSV의 `bcaab4b3…0c7f`, 카메라별은 이전처럼 `e065e390…c9e6`).
+  LAST에서 `LINCAM`·`LINSRC`·`LINBCAM`은 카메라를 정했을 때만 정보로 붙고(함수 선택에는 쓰지 않는다), `LINWHY`의 `no camera ID`·`camera <id> not in table`은 나오지 않는다.
+  이번 실행이 쓰지 않는 `LINFUNC`가 입력 헤더에 있으면 다른 `LIN*`처럼 지운다.
+- 경고 문구: `LINCOR = T` 입력의 경고에 이전에 쓴 함수를 적는다(`LINFUNC`, 없으면 `LINTAB`이 카메라별 표면 `calibration`). LAST에서 `CAM_ID`가 master bias 파일명의 카메라와 다르면
+  "linearity function of … used" 없이 두 카메라만 알린다(master가 다른 카메라 것일 수 있다는 경고).
+- `MANIFEST.in`에 LAST CSV 한 줄(sdist·wheel에 포함).
+### 사용처가 확인할 것
+- 잡음 모형과 visualize "raw (rebuilt)" 그림의 한계는 0.19.0 「사용처가 확인할 것」 그대로다(크기는 r 수준에 비례하므로 LAST에서 더 작다).
+- 깊이 기준(`UL5SKY_*`, `qa --depth-min`)과 검출 수는 0.19.0–0.20.0 기본 결과와 다시 비교해야 한다(영향 크기 참고).
+
 ## 0.20.0 (2026-12-19)
 파괴적 + 수치 변경. 사용처가 확인할 것:
 - master bias·dark·flat을 직접 넘기지 않는 보정은 이제 master 목록 `CALIBDATA_MASTERDIR/summary.ascii_fixed_width` 대신 **마스터 고르기 표**(JSON, 아래 「추가」)에서 master를 고른다.

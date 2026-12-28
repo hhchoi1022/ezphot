@@ -91,8 +91,8 @@ The dominant execution flow is:
 The package version is `0.5.0`, requires Python 3.9 or newer, and has no
 installed command-line entry point. `setup.py` reads dependencies directly from
 `requirements.txt`; `MANIFEST.in` includes configuration and utility resources
-and the 7DT linearity table `ezphot/methods/data/linearity_function_FINAL_smooth.csv`,
-and excludes `ezphot/analysis` and generated documentation.
+and the 7DT linearity files `ezphot/methods/data/linearity_function_FINAL_smooth.csv` and
+`ezphot/methods/data/last_fig12_digitized.csv`, and excludes `ezphot/analysis` and generated documentation.
 
 Root maintenance files need care:
 
@@ -301,11 +301,14 @@ only) and the header cards `MMAPFILE`, `MMAPMD5`, `*DAYS`, `DARKFLAG`/`FLATFLAG`
 Frames outside the map (other telescopes, 7DT LOW or 2x2) need all masters passed
 directly.
 Full BDF correction (`correct_bdf`, `linearity=True` by default) also divides 7DT
-GAIN 2750 1x1 frames, between the dark subtraction and the flat division, by the
-camera's linearity function r(raw - bias) from the package table
+GAIN 2750 1x1 frames, between the dark subtraction and the flat division, by a
+linearity function r(raw - bias): `True`/`'last'` = the LAST function (digitised
+Fig. 12 of Ofek et al. 2023, `methods/data/last_fig12_digitized.csv`, smoothed,
+continued below 25.7 ADU and normalised in `_last_function`; every such frame),
+`'calibration'` = the camera's function from the package table
 `methods/data/linearity_function_FINAL_smooth.csv` (camera = raw `CAM_ID`, else the
-`_C<id>` of the master bias file name; only cameras in the table; not applied again
-when the input has `LINCOR = T`) and records `LINCOR` and related `LIN*` header
+`_C<id>` of the master bias file name; only cameras in the table). It is not applied again
+when the input has `LINCOR = T` and records `LINCOR`, `LINFUNC` and related `LIN*` header
 cards; `linearity=False` turns it off, and the separate bias/dark/flat methods never apply it.
 
 ### Masks: `methods/maskgenerator.py`
