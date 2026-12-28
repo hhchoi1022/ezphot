@@ -5,6 +5,7 @@ recursive-include ezphot/configuration *
 recursive-include ezphot/utils *
 include ezphot/methods/data/linearity_function_FINAL_smooth.csv
 include ezphot/methods/data/last_fig12_digitized.csv
+include ezphot/methods/data/linearity_function_7DT_20261228.csv
 prune docs/_build
 prune ezphot/analysis
 global-exclude *.py[cod] __pycache__/* *.so

@@ -29,12 +29,22 @@ _LINEARITY_PATH = Path(__file__).resolve().parent / 'data' / 'linearity_function
 _LINEARITY_SHA256 = 'e065e390f75ff30c8dcadb4c674b81daa2e8bf97a5e3bbca0ce5ea26b4d4c9e6'
 _LINEARITY_CACHE = None
 
-# LAST linearity function (one for every camera; the correct_bdf default): package copy of the digitised Fig. 12 of
+# LAST linearity function (one for every camera; used by correct_bdf with linearity = 'last'): package copy of the digitised Fig. 12 of
 # Ofek et al. 2023 (adu_dark_subtracted = L [ADU], correction_factor = r), unchanged. Read, sha256-checked,
 # smoothed, continued and normalised once per process (_last_function).
 _LAST_PATH = Path(__file__).resolve().parent / 'data' / 'last_fig12_digitized.csv'
 _LAST_SHA256 = 'bcaab4b3b25b5c8ce9d98d0b34ade1d405a6bfdea58cd255b587a0610a260c7f'
 _LAST_CACHE = None
+
+# Common 7DT linearity function (one function for the cameras in _COMMON_CAMERAS; the correct_bdf default): package copy of
+# the 2026-12-28 table (logL = log10 L 0.00..4.80 step 0.02 ascending, L_adu, r, r_err, basis; GAIN 2750, 1x1), unchanged.
+# Read and sha256-checked once per process (_common_function); used as it is (no smoothing, continuation or normalisation).
+_COMMON_PATH = Path(__file__).resolve().parent / 'data' / 'linearity_function_7DT_20261228.csv'
+_COMMON_SHA256 = '7ba2162c46bd437f781ef960b180163f7522675ef575ed7f8ea9b30141fb38b3'
+_COMMON_CACHE = None
+# Cameras (CAM_ID) the common function is applied to (the scope it was delivered for); other cameras are not corrected
+_COMMON_CAMERAS = frozenset({31090, 31091, 31093, 31102, 31116, 31145, 31164, 31165,
+                             31166, 31167, 31204, 31232, 31234, 31235, 31241, 31243})
 
 
 def _linearity_table():
@@ -86,6 +96,20 @@ def _last_function():
         norm = float(np.mean(np.interp(np.log10(np.geomspace(1000, 5000, 30)), logL, smooth)))
         _LAST_CACHE = (logL, smooth / norm, slope / norm)
     return _LAST_CACHE
+
+
+def _common_function():
+    """(log10 L, r) of the common 7DT function: the logL and r columns of its table in file order (ascending log10 L;
+    r_err, empty from 3162 ADU up, is not read). ValueError if the sha256 of the table is not the expected one."""
+    global _COMMON_CACHE
+    if _COMMON_CACHE is None:
+        content = _COMMON_PATH.read_bytes()
+        sha256 = hashlib.sha256(content).hexdigest()
+        if sha256 != _COMMON_SHA256:
+            raise ValueError(f"Common linearity table {_COMMON_PATH} has sha256 {sha256}, expected {_COMMON_SHA256}")
+        tbl = ascii.read(content.decode(), format='csv')
+        _COMMON_CACHE = (np.asarray(tbl['logL'], dtype=float), np.asarray(tbl['r'], dtype=float))
+    return _COMMON_CACHE
 
 
 def _linearity_ratio(L, logL, r, slope: float = None, nrows: int = 512):
@@ -209,10 +233,14 @@ class Preprocess:
         save : bool, optional
             Whether to save the corrected image.
         linearity : bool or str, optional
-            7DT linearity correction: True or 'last' (default) = the LAST function, 'calibration' = the per-camera table,
-            False = off; any other value raises ValueError. Between the dark subtraction and the flat division the image is
-            divided by r(L), L = raw - bias per pixel [ADU] (dark included, before the flat), so the result is the
-            uncorrected image / r(L). Applied only to 7DT frames with GAIN 2750 and binning 1.
+            7DT linearity correction: True or 'common' (default) = the common 7DT function, 'last' = the LAST function,
+            'calibration' = the per-camera table, False = off; any other value raises ValueError. Between the dark
+            subtraction and the flat division the image is divided by r(L), L = raw - bias per pixel [ADU] (dark included,
+            before the flat), so the result is the uncorrected image / r(L). Applied only to 7DT frames with GAIN 2750 and binning 1.
+            'common': one function for the cameras 31090, 31091, 31093, 31102, 31116, 31145, 31164, 31165, 31166, 31167,
+            31204, 31232, 31234, 31235, 31241, 31243, the table ezphot/methods/data/linearity_function_7DT_20261228.csv as
+            it is (log10 L 0-4.8, step 0.02), interpolated in log10 L, L < 1 ADU -> 1 ADU, held above its last point
+            (63 096 ADU); frames of other cameras or without a camera ID are not corrected.
             'last': one function for every camera, ezphot/methods/data/last_fig12_digitized.csv (digitised Fig. 12 of
             Ofek et al. 2023) smoothed (Savitzky-Golay order 1, length 5), interpolated in log10 L, below its first point
             (25.7 ADU) continued with the slope of its first two smoothed points, held above its last point, L < 1 ADU -> 1 ADU,
@@ -222,7 +250,7 @@ class Preprocess:
             Camera = the raw header CAM_ID, else the _C<id> of the bias file name (if both exist and differ, CAM_ID with a warning).
             Other frames, or False, give the same image as without it. A frame whose header has LINCOR = T is not corrected again.
             Header: LINCOR (applied), LINCAM (camera, when found), LINSRC ('CAM_ID' or 'BIASPATH'), LINBCAM (bias-name camera,
-            only when it differs from CAM_ID), LINFUNC ('last' or 'calibration', applied only), LINTAB (sha256 of the function's
+            only when it differs from CAM_ID), LINFUNC ('common', 'last' or 'calibration', applied only), LINTAB (sha256 of the function's
             file, applied only), LINWHY (reason, not applied only).
         master_cards : dict, optional
             Header cards of the master-map lookup of the masters not passed directly (mastermap.masters_from_map, as
@@ -327,19 +355,20 @@ class Preprocess:
         return fdbcalib_data
 
     def _linearity_setup(self, target_img, bias_image, linearity: Union[bool, str]):
-        """Linearity step of correct_bdf: ((log10 L, r) of the camera ('calibration') or (log10 L, r, slope) of the LAST
-        function ('last'), or None) and the header cards. ValueError for a linearity that is not True, False, 'last' or 'calibration'.
+        """Linearity step of correct_bdf: ((log10 L, r) of the common function ('common') or of the camera ('calibration'),
+        or (log10 L, r, slope) of the LAST function ('last'), or None) and the header cards. ValueError for a linearity
+        that is not True, False, 'common', 'last' or 'calibration'.
 
         Cards None (nothing written) for a frame whose header already has LINCOR = T: it is not corrected again.
         Not applied: LINCOR = F and the reason in LINWHY. A warning only for 7DT GAIN 2750 1x1 frames that are not corrected
-        ('calibration': no camera ID, camera not in the table) and for a CAM_ID that differs from the camera of the bias file name.
+        ('common', 'calibration': no camera ID, camera not in the table) and for a CAM_ID that differs from the camera of the bias file name.
         """
         if isinstance(linearity, (bool, np.bool_)):
-            function = 'last' if linearity else None
-        elif isinstance(linearity, str) and linearity in ('last', 'calibration'):
+            function = 'common' if linearity else None
+        elif isinstance(linearity, str) and linearity in ('common', 'last', 'calibration'):
             function = linearity
         else:
-            raise ValueError(f"linearity must be True, False, 'last' or 'calibration', not {linearity!r}")
+            raise ValueError(f"linearity must be True, False, 'common', 'last' or 'calibration', not {linearity!r}")
         name = target_img.path.name
         header = target_img.header
         if header.get('LINCOR') is True:
@@ -370,7 +399,7 @@ class Preprocess:
         cam_bias = int(match.group(1)) if match else None
         cam = cam_raw if cam_raw is not None else cam_bias
         if cam is None:
-            if function == 'calibration':
+            if function in ('common', 'calibration'):
                 print(f"[WARNING] {name}: no camera ID (no CAM_ID in the header, no _C<id> in {bias_name}); linearity correction not applied")
                 return None, dict(LINCOR = False, LINWHY = 'no camera ID')
             cards = {}   # 'last' needs no camera
@@ -385,6 +414,11 @@ class Preprocess:
             cards['LINBCAM'] = cam_bias
         if function == 'last':
             return _last_function(), dict(LINCOR = True, **cards, LINFUNC = 'last', LINTAB = _LAST_SHA256)
+        if function == 'common':
+            if cam not in _COMMON_CAMERAS:
+                print(f"[WARNING] {name}: camera {cam} not in the linearity table; linearity correction not applied")
+                return None, dict(LINCOR = False, **cards, LINWHY = f'camera {cam} not in table')
+            return _common_function(), dict(LINCOR = True, **cards, LINFUNC = 'common', LINTAB = _COMMON_SHA256)
         table = _linearity_table()
         if cam not in table:
             print(f"[WARNING] {name}: camera {cam} not in the linearity table; linearity correction not applied")

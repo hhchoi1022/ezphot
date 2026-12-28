@@ -175,10 +175,10 @@ class ImageMethod:
         save : bool, optional
             Whether to save the corrected image.
         linearity : bool or str, optional
-            7DT linearity correction between the dark subtraction and the flat division: True or 'last' (default) = the
-            LAST function (every 7DT GAIN 2750 1x1 frame), 'calibration' = the per-camera table (only 7DT GAIN 2750 1x1
-            frames of a camera in the table), False = off; other values raise ValueError. Header LINCOR, LINFUNC etc.;
-            see Preprocess.correct_bdf.
+            7DT linearity correction between the dark subtraction and the flat division: True or 'common' (default) = the
+            common 7DT function (only 7DT GAIN 2750 1x1 frames of its 16 cameras), 'last' = the LAST function (every 7DT
+            GAIN 2750 1x1 frame), 'calibration' = the per-camera table (only 7DT GAIN 2750 1x1 frames of a camera in the
+            table), False = off; other values raise ValueError. Header LINCOR, LINFUNC etc.; see Preprocess.correct_bdf.
         master_map : str or Path, optional
             The master map JSON for the masters not given. None = config CALIBDATA_MASTERMAP (ValueError when not set).
             Header: MMAPFILE (map file name), MMAPMD5, BIASDAYS / DARKDAYS / FLATDAYS (master night - frame night, masters

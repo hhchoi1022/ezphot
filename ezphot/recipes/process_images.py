@@ -19,13 +19,13 @@ Python:
 CLI (images are found with DataBrowser('scidata') unless --paths is given):
     python -m ezphot.recipes.process_images --objname EG21 --observatory 7DT --filter m400 \
         --ra 76.3 --dec -68.0 --n-proc 4 [--no-platesolve] \
-        [--preprocess [--master-map map.json] [--linearity-function {last,calibration}] [--no-linearity]] [--out summary.csv]
+        [--preprocess [--master-map map.json] [--linearity-function {common,last,calibration}] [--no-linearity]] [--out summary.csv]
     --master-map : with --preprocess, the master map JSON that gives each frame its master bias, dark and flat
     (default: config CALIBDATA_MASTERMAP; see ezphot.methods.mastermap). A frame the map does not give masters for
     fails with step 'correct_bdf' and error '<status>: <reasons>' (status excluded / waiting / error).
-    --linearity-function : with --preprocess, the 7DT linearity function of correct_bdf: last (default; every 7DT
-    GAIN 2750 1x1 frame) or calibration (the per-camera table; only 7DT GAIN 2750 1x1 frames of a camera in it),
-    see Preprocess.correct_bdf.
+    --linearity-function : with --preprocess, the 7DT linearity function of correct_bdf: common (default; one
+    function, only 7DT GAIN 2750 1x1 frames of its 16 cameras), last (the LAST function; every 7DT GAIN 2750 1x1 frame)
+    or calibration (the per-camera table; only 7DT GAIN 2750 1x1 frames of a camera in it), see Preprocess.correct_bdf.
     --no-linearity : with --preprocess, skip the 7DT linearity correction of correct_bdf (default on; overrides
     --linearity-function).
     --no-figures : skip process_images' own diagnostic PNGs (sourcemask, bkgmap, bkgrms,
@@ -90,7 +90,7 @@ def process_image(target_img: ScienceImage,
     mag_faint_shift : added to the per-filter reference-star faint limit (mag_upper), e.g. 1.5
     to include fainter stars in the ZP fit and the ZP figures.
     bkgrms : use this error map instead of calculating one (stacks keep the propagated bkgrms).
-    linearity : passed to correct_bdf (do_preprocess only): 7DT linearity correction (True / 'last', 'calibration', False).
+    linearity : passed to correct_bdf (do_preprocess only): 7DT linearity correction (True / 'common', 'last', 'calibration', False).
     master_map : passed to correct_bdf (do_preprocess only): master map JSON (None = config CALIBDATA_MASTERMAP).
     """
     cfg = _config(config)
@@ -239,8 +239,8 @@ def main(argv=None):
     ap.add_argument('--master-map',
                     help='with --preprocess: master map JSON of the master bias, dark and flat '
                          '(default: config CALIBDATA_MASTERMAP)')
-    ap.add_argument('--linearity-function', choices=('last', 'calibration'), default='last',
-                    help='with --preprocess: 7DT linearity function of correct_bdf, last (default) or calibration '
+    ap.add_argument('--linearity-function', choices=('common', 'last', 'calibration'), default='common',
+                    help='with --preprocess: 7DT linearity function of correct_bdf, common (default), last or calibration '
                          '(per-camera table)')
     ap.add_argument('--no-linearity', action='store_true',
                     help='with --preprocess: skip the 7DT linearity correction of correct_bdf (default on; '

@@ -1,5 +1,5 @@
 # ezphot/__init__.py
-__version__ = "0.21.0"
+__version__ = "0.22.0"
 
 def initialize(configpath=None):
     """Initialize ezphot configuration.
